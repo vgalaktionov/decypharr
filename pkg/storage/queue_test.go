@@ -117,3 +117,32 @@ func TestQueueCleanupFailureRetainsEntry(t *testing.T) {
 		t.Fatalf("successful entry remains: %v", err)
 	}
 }
+
+func TestDeleteQueuedMissingEntrySucceeds(t *testing.T) {
+	queue, err := appendstore.Open(filepath.Join(t.TempDir(), "queue.db"), appendstore.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = queue.Close() })
+	s := &Storage{queue: queue}
+	called := false
+	cleanup := func(*Entry) error { called = true; return nil }
+	if err := s.DeleteQueued("gone", cleanup); err != nil {
+		t.Fatalf("delete with cleanup of a missing entry: %v", err)
+	}
+	if err := s.DeleteQueued("gone", nil); err != nil {
+		t.Fatalf("delete of a missing entry: %v", err)
+	}
+	if called {
+		t.Fatal("cleanup ran for a missing entry")
+	}
+	if err := s.AddQueue(&Entry{InfoHash: "present"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteQueued("PRESENT", cleanup); err != nil || !called {
+		t.Fatalf("delete of a present entry: err=%v cleanup ran=%v", err, called)
+	}
+	if _, err := s.GetQueued("present"); !errors.Is(err, appendstore.ErrKeyNotFound) {
+		t.Fatalf("present entry still there: %v", err)
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sirrobot01/appendstore"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -47,6 +48,11 @@ func (s *Storage) DeleteQueued(infohash string, cleanup func(*Entry) error) erro
 	key := strings.ToLower(infohash)
 	if cleanup != nil {
 		entry, err := s.GetQueued(key)
+		if errors.Is(err, appendstore.ErrKeyNotFound) {
+			// Already gone: deleting it again succeeds, or the *arr apps
+			// retry the delete every minute until they restart.
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -54,7 +60,7 @@ func (s *Storage) DeleteQueued(infohash string, cleanup func(*Entry) error) erro
 			return fmt.Errorf("clean up queued entry %q: %w", key, err)
 		}
 	}
-	if err := s.queue.Delete(key); err != nil {
+	if err := s.queue.Delete(key); err != nil && !errors.Is(err, appendstore.ErrKeyNotFound) {
 		return fmt.Errorf("delete queued entry %q: %w", key, err)
 	}
 	return nil
