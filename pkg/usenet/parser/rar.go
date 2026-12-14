@@ -143,6 +143,8 @@ func (p *RARParser) Process(ctx context.Context, group *FileGroup, password stri
 		}
 		return group.Files[i].Number < group.Files[j].Number
 	})
+	// Renamed sets can be out of order by name; follow the volume headers.
+	group.Files = orderVolumesByHeader(ctx, p.source, group.Files, p.maxConcurrent)
 
 	volumes, err := buildArchiveVolumeDescriptors(group)
 	if err != nil {

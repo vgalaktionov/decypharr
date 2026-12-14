@@ -362,6 +362,7 @@ func (p *NZBParser) groupFiles(ctx context.Context, files []manifest.File) map[s
 	// Merge obfuscated RAR groups - when subjects are random strings,
 	// each RAR volume gets its own group. This merges them back together.
 	groups = p.mergeObfuscatedRarGroups(groups)
+	groups = p.mergeOrphanFirstVolumes(ctx, groups)
 
 	return groups
 }
