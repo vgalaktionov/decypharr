@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -409,6 +410,48 @@ type httpTransport struct {
 	last types.DownloadLink
 }
 
+// Upstream reads use bounded Range windows instead of "bytes=N-". Some
+// providers (TorBox) bill the requested range against a daily cap, so an
+// open-ended request for a 2 MB probe of a 60 GB file costs 60 GB. A window
+// starts at windowMin and doubles while the reader stays sequential, up to
+// windowMax; a seek or reconnect starts a new session-level open at windowMin.
+const (
+	windowMin int64 = 8 << 20
+	windowMax int64 = 64 << 20
+)
+
+func (t *httpTransport) rangeRequest(ctx context.Context, url string, start, end int64) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, link.NewPermanentError(err, "request_creation_failed")
+	}
+	if end > 0 {
+		req.Header.Set("Range", "bytes="+strconv.FormatInt(start, 10)+"-"+strconv.FormatInt(end-1, 10))
+	} else {
+		req.Header.Set("Range", "bytes="+strconv.FormatInt(start, 10)+"-")
+	}
+	req.Header.Set("Accept-Encoding", "identity")
+	resp, err := t.client.Do(req)
+	if err != nil {
+		return nil, link.ClassifyTransportError(err)
+	}
+	return resp, nil
+}
+
+// contentRangeTotal returns the total size from "bytes a-b/total", or -1.
+func contentRangeTotal(h http.Header) int64 {
+	cr := h.Get("Content-Range")
+	i := strings.LastIndexByte(cr, '/')
+	if i < 0 {
+		return -1
+	}
+	n, err := strconv.ParseInt(cr[i+1:], 10, 64)
+	if err != nil {
+		return -1
+	}
+	return n
+}
+
 func (t *httpTransport) open(ctx context.Context, pos int64) (io.ReadCloser, error) {
 	dl, err := t.getLink(ctx)
 	if err != nil {
@@ -418,27 +461,34 @@ func (t *httpTransport) open(ctx context.Context, pos int64) (io.ReadCloser, err
 	t.last = dl
 	t.mu.Unlock()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dl.DownloadLink, nil)
-	if err != nil {
-		return nil, link.NewPermanentError(err, "request_creation_failed")
-	}
-	// A bounded slice also bounds the request end so the body EOFs at the
-	// slice boundary.
 	absStart := t.base + pos
+	// hardEnd is the exclusive end of what this transport may serve; -1
+	// until the server reports the total size.
+	hardEnd := int64(-1)
 	if t.limit > 0 {
-		req.Header.Set("Range", "bytes="+strconv.FormatInt(absStart, 10)+"-"+strconv.FormatInt(t.base+t.limit-1, 10))
-	} else {
-		req.Header.Set("Range", "bytes="+strconv.FormatInt(absStart, 10)+"-")
+		hardEnd = t.base + t.limit
 	}
-	req.Header.Set("Accept-Encoding", "identity")
+	winEnd := absStart + windowMin
+	if hardEnd > 0 && winEnd > hardEnd {
+		winEnd = hardEnd
+	}
 
-	resp, err := t.client.Do(req)
+	resp, err := t.rangeRequest(ctx, dl.DownloadLink, absStart, winEnd)
 	if err != nil {
-		return nil, link.ClassifyTransportError(err)
+		return nil, err
 	}
 	switch {
 	case resp.StatusCode == http.StatusPartialContent:
-		return resp.Body, nil
+		if hardEnd < 0 {
+			hardEnd = contentRangeTotal(resp.Header)
+		}
+		if hardEnd < 0 || winEnd >= hardEnd {
+			return resp.Body, nil
+		}
+		return &windowBody{
+			t: t, ctx: ctx, url: dl.DownloadLink, body: resp.Body,
+			pos: absStart, winEnd: winEnd, hardEnd: hardEnd, window: windowMin,
+		}, nil
 	case resp.StatusCode == http.StatusOK && absStart == 0 && t.limit <= 0:
 		return resp.Body, nil
 	case resp.StatusCode == http.StatusOK && t.limit <= 0 && absStart > 0 && absStart <= sessionSeekDiscardMax:
@@ -461,6 +511,86 @@ func (t *httpTransport) open(ctx context.Context, pos int64) (io.ReadCloser, err
 		resp.Body.Close()
 		return nil, link.ClassifyStreamStatus(status, header)
 	}
+}
+
+// windowBody reads [pos, hardEnd) as consecutive bounded Range requests,
+// opening the next window when one is used up. A window that ends early
+// returns io.ErrUnexpectedEOF so the session resumes at its own offset.
+type windowBody struct {
+	t       *httpTransport
+	ctx     context.Context
+	url     string
+	body    io.ReadCloser
+	pos     int64 // absolute offset of the next byte
+	winEnd  int64 // exclusive end of the current window
+	hardEnd int64 // exclusive end of the target
+	window  int64
+}
+
+func (w *windowBody) Read(p []byte) (int, error) {
+	for {
+		if w.body == nil {
+			return 0, os.ErrClosed
+		}
+		n, err := w.body.Read(p)
+		w.pos += int64(n)
+		if err != io.EOF {
+			return n, err
+		}
+		if w.pos >= w.hardEnd {
+			return n, io.EOF
+		}
+		if w.pos < w.winEnd {
+			return n, io.ErrUnexpectedEOF
+		}
+		_ = w.body.Close()
+		w.body = nil
+		if nerr := w.next(); nerr != nil {
+			if n > 0 {
+				return n, nil // deliver the bytes; next Read reports the error
+			}
+			return 0, nerr
+		}
+		if n > 0 {
+			return n, nil
+		}
+	}
+}
+
+func (w *windowBody) next() error {
+	if w.window < windowMax {
+		w.window *= 2
+	}
+	end := w.pos + w.window
+	if end > w.hardEnd {
+		end = w.hardEnd
+	}
+	resp, err := w.t.rangeRequest(w.ctx, w.url, w.pos, end)
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode != http.StatusPartialContent {
+		status, header := resp.StatusCode, resp.Header
+		_, _ = io.CopyN(io.Discard, resp.Body, 512)
+		resp.Body.Close()
+		if status == http.StatusOK {
+			return link.NewPermanentError(
+				fmt.Errorf("server ignored range request at offset %d", w.pos), "no_range_support")
+		}
+		return link.ClassifyStreamStatus(status, header)
+	}
+	w.body = resp.Body
+	w.winEnd = end
+	return nil
+}
+
+func (w *windowBody) Close() error {
+	if w.body == nil {
+		return nil
+	}
+	err := w.body.Close()
+	w.body = nil
+	return err
 }
 
 func (t *httpTransport) recover(ctx context.Context, err error, attempt int) error {

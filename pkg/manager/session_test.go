@@ -80,7 +80,7 @@ func (c *fakeCDN) handler(w http.ResponseWriter, r *http.Request) {
 
 	start := int64(0)
 	if rng := r.Header.Get("Range"); rng != "" {
-		value := strings.TrimSuffix(strings.TrimPrefix(rng, "bytes="), "-")
+		value, _, _ := strings.Cut(strings.TrimPrefix(rng, "bytes="), "-")
 		if parsed, err := strconv.ParseInt(value, 10, 64); err == nil {
 			start = parsed
 		}
