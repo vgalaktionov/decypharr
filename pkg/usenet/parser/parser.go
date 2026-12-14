@@ -19,6 +19,7 @@ import (
 	"github.com/sirrobot01/decypharr/pkg/storage"
 	"github.com/sirrobot01/decypharr/pkg/usenet/manifest"
 	"github.com/sourcegraph/conc/iter"
+	"golang.org/x/sync/errgroup"
 )
 
 var ErrMoreRarDataNeeded = fmt.Errorf("rar: need more data")
@@ -902,6 +903,16 @@ func (p *NZBParser) enrichGroupWithFileInfo(ctx context.Context, group *FileGrou
 		lastFileSize = lastResult.data.Size
 	}
 
+	// Volumes are sized like the reference file unless they have their own
+	// header. The "last" file above is the last by NZB file number, which
+	// obfuscated posts randomise ("[8/20]" on every volume), so the real,
+	// shorter last volume could be sized from the reference and its final
+	// article estimated from the NZB byte count, which breaks the RAR map.
+	// Read the header of every file whose segment count or final article
+	// differs from the reference: that is the short last volume, plus an odd
+	// first one.
+	p.recordOddFileSizes(ctx, group, firstFile, lastFile)
+
 	group.metadata = &fileAnalysisResult{
 		fileSize:     fileSize,
 		lastFileSize: lastFileSize,
@@ -909,6 +920,63 @@ func (p *NZBParser) enrichGroupWithFileInfo(ctx context.Context, group *FileGrou
 		lastFileKey:  fileMetaKey(lastFile),
 	}
 	return nil
+}
+
+// recordOddFileSizes fetches the yEnc header of each archive volume whose
+// segment count or final article size differs from the reference file's.
+// Volumes of one post share both, so this usually reads one or two headers.
+// A failed fetch is left to the old estimate, so a missing article costs no
+// more than before.
+func (p *NZBParser) recordOddFileSizes(ctx context.Context, group *FileGroup, reference, last manifest.File) {
+	if group.Type == storage.NZBFileTypeMedia {
+		return
+	}
+	skip := map[string]bool{fileMetaKey(reference): true, fileMetaKey(last): true}
+	var odd []manifest.File
+	for _, f := range group.Files {
+		key := fileMetaKey(f)
+		if key == "" || skip[key] ||
+			(len(f.Segments) == len(reference.Segments) && finalSegmentBytes(f) == finalSegmentBytes(reference)) {
+			continue
+		}
+		if meta, ok := group.fileMeta[key]; ok && meta.fileSize > 0 {
+			continue // already known from content detection
+		}
+		odd = append(odd, f)
+	}
+	if len(odd) == 0 {
+		return
+	}
+	headers := make([]*nntp.YencMetadata, len(odd))
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(max(1, p.maxConcurrent))
+	for i, f := range odd {
+		g.Go(func() error {
+			data, err := fetchFileHeader(gctx, p.source, f)
+			if err != nil {
+				p.logger.Debug().Err(err).Str("file", f.Filename).Msg("Could not read volume header; estimating its size")
+				return nil
+			}
+			headers[i] = data
+			return nil
+		})
+	}
+	_ = g.Wait()
+	for i, f := range odd {
+		p.recordFileMetadata(group, f, headers[i])
+	}
+}
+
+// finalSegmentBytes is the NZB byte count of a file's highest-numbered article.
+func finalSegmentBytes(f manifest.File) int64 {
+	var number int
+	var bytes int64
+	for _, segment := range f.Segments {
+		if segment.Number >= number {
+			number, bytes = segment.Number, segment.Bytes
+		}
+	}
+	return bytes
 }
 
 func (p *NZBParser) recordFileMetadata(group *FileGroup, file manifest.File, data *nntp.YencMetadata) {
