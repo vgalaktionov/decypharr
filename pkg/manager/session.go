@@ -41,6 +41,10 @@ const (
 	sessionResumeBaseDelay = 500 * time.Millisecond
 )
 
+// sessionRecoverTimeout bounds one recovery step (link refresh, backoff), so
+// a stalled debrid API fails a Read within sessionMaxResumes x this.
+var sessionRecoverTimeout = 35 * time.Second
+
 // StreamReader is a resilient, seekable byte stream over one remote file.
 // All recovery (link refresh, backoff, reconnect-at-offset) happens inside
 // Read; consumers see either bytes or a typed error once recovery is
@@ -242,7 +246,11 @@ func (s *session) recoverStep(err error, attempt *int) error {
 		return err
 	}
 	s.mu.Unlock()
-	rerr := s.t.recover(s.ctx, err, *attempt)
+	// Each recovery (link refresh or backoff) gets its own deadline, so a
+	// stalled debrid API can't hold a Read for minutes per resume.
+	rctx, cancel := context.WithTimeout(s.ctx, sessionRecoverTimeout)
+	rerr := s.t.recover(rctx, err, *attempt)
+	cancel()
 	s.mu.Lock()
 	if s.closed {
 		return os.ErrClosed

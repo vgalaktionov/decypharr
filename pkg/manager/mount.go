@@ -87,6 +87,33 @@ func (m *Manager) WarmFileCache(filePaths []string) error {
 	return nil
 }
 
+// maxBackgroundWarms caps concurrent background warm batches. Their reads can
+// hang in the kernel, so when the slots are full new warms are skipped rather
+// than queued: the arr's own probe reads the same bytes anyway.
+const maxBackgroundWarms = 4
+
+var backgroundWarms = make(chan struct{}, maxBackgroundWarms)
+
+// WarmFileCacheAsync warms filePaths in the background without blocking the
+// caller. It returns false when the warm was skipped because all slots are busy.
+func (m *Manager) WarmFileCacheAsync(name string, filePaths []string) bool {
+	if len(filePaths) == 0 {
+		return true
+	}
+	select {
+	case backgroundWarms <- struct{}{}:
+	default:
+		m.logger.Debug().Str("entry", name).Msg("cache warm skipped: warm slots busy")
+		return false
+	}
+	go func() {
+		defer func() { <-backgroundWarms }()
+		_ = m.WarmFileCache(filePaths)
+		m.logger.Debug().Str("entry", name).Msgf("Warmed cache for %d files", len(filePaths))
+	}()
+	return true
+}
+
 // warmOneFile reads the head and (for large enough files) the tail of path,
 // going through the mount so the FUSE/VFS cache is populated.
 func (m *Manager) warmOneFile(ctx context.Context, path string) error {

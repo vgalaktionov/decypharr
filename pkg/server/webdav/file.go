@@ -1,12 +1,14 @@
 package webdav
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/customerror"
@@ -52,16 +54,30 @@ func (h *Handler) StreamResponse(entry *storage.Entry, name string, size int64, 
 		strings.HasPrefix(strings.ToLower(client), "rclone/") {
 		owner = manager.RewindOwnerDownstream
 	}
-	stream, err := h.manager.OpenStreamWithRewindOwner(r.Context(), entry, name, start, client, owner)
+	// Opening the stream (link fetch, validation, first connect) gets a hard
+	// deadline. A throttled or stalled debrid API otherwise holds this request
+	// for many minutes (API retries x session resumes), the FUSE read behind it
+	// sits in D state, and every other reader of the same pages queues behind
+	// it. Failing fast turns that into an I/O error the reader can handle.
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	openTimer := time.AfterFunc(StreamOpenTimeout, cancel)
+	stream, err := h.manager.OpenStreamWithRewindOwner(ctx, entry, name, start, client, owner)
 	if err != nil {
-		return customerror.NewError(err, http.StatusInternalServerError, "server.internal_error", false, false)
+		openTimer.Stop()
+		return customerror.NewError(openErr(err, ctx), http.StatusServiceUnavailable, "server.stream_open_failed", false, false)
 	}
 	defer stream.Close()
 
 	// Fast-fail before headers: an unreachable link becomes a proper error
 	// status instead of a dead 200.
 	if err := stream.Prime(); err != nil {
-		return customerror.FromError(err)
+		openTimer.Stop()
+		return customerror.NewError(openErr(err, ctx), http.StatusServiceUnavailable, "server.stream_open_failed", false, false)
+	}
+	if !openTimer.Stop() {
+		// The deadline fired just as Prime returned; the context is gone.
+		return customerror.NewError(fmt.Errorf("stream open exceeded %s", StreamOpenTimeout), http.StatusServiceUnavailable, "server.stream_open_failed", false, false)
 	}
 
 	length := end - start + 1
@@ -84,6 +100,17 @@ func (h *Handler) StreamResponse(entry *storage.Entry, name string, size int64, 
 		return customerror.NewError(err, http.StatusInternalServerError, "server.internal_error", false, true)
 	}
 	return nil
+}
+
+// StreamOpenTimeout bounds how long a WebDAV GET may spend obtaining and
+// connecting to the upstream link before it answers with an error.
+var StreamOpenTimeout = 45 * time.Second
+
+func openErr(err error, ctx context.Context) error {
+	if ctx.Err() != nil {
+		return fmt.Errorf("stream open exceeded %s: %w", StreamOpenTimeout, err)
+	}
+	return err
 }
 
 // resolveRange maps a Range header to file-relative offsets (byte-ranged

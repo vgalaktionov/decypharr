@@ -213,12 +213,10 @@ func (d *Downloader) processSymlink(ctx context.Context, entry *storage.Entry, m
 		if len(probeFiles) > MaxNZBPreCacheFiles {
 			probeFiles = probeFiles[:MaxNZBPreCacheFiles]
 		}
-		d.logger.Debug().Int("files", len(probeFiles)).Msgf("Warming cache for %s", entry.Name)
-		if err := d.manager.WarmFileCache(probeFiles); err != nil {
-			d.logger.Error().Msgf("Failed to warm cache: %s", err)
-		} else {
-			d.logger.Debug().Str("entry", entry.Name).Msgf("Warmed cache for %d/%d files", len(probeFiles), len(filePaths))
-		}
+		// The warm runs in the background: a read on the mount can block in
+		// the kernel past any timeout (a stalled debrid link), and the entry
+		// must not wait for it, or the arr never sees the download complete.
+		d.manager.WarmFileCacheAsync(entry.Name, probeFiles)
 	}
 
 	d.completeEntry(entry)
