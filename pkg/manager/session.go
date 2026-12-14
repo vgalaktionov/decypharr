@@ -29,6 +29,11 @@ const (
 	// sessionStallTimeout bounds a single blocking Read with no bytes
 	// flowing; matches the vfs downloader no-progress watchdog.
 	sessionStallTimeout = 90 * time.Second
+	// sessionConnectTimeout bounds one transport open: link resolution plus
+	// waiting for response headers. A provider that accepts the connection
+	// but never answers would otherwise pin the session, and the cache range
+	// it serves, until the process restarts.
+	sessionConnectTimeout = 30 * time.Second
 	// sessionSeekDiscardMax is the largest forward seek served by discarding
 	// bytes from the open body instead of reconnecting.
 	sessionSeekDiscardMax = 256 << 10
@@ -82,8 +87,9 @@ type session struct {
 	t      transport
 	size   int64
 
-	idleTimeout  time.Duration
-	stallTimeout time.Duration
+	idleTimeout    time.Duration
+	stallTimeout   time.Duration
+	connectTimeout time.Duration
 
 	mu         sync.Mutex
 	pos        int64
@@ -126,8 +132,9 @@ func newSession(ctx context.Context, t transport, size, offset int64) *session {
 		t:            t,
 		size:         size,
 		pos:          offset,
-		idleTimeout:  sessionIdleTimeout,
-		stallTimeout: sessionStallTimeout,
+		idleTimeout:    sessionIdleTimeout,
+		stallTimeout:   sessionStallTimeout,
+		connectTimeout: sessionConnectTimeout,
 	}
 }
 
@@ -179,15 +186,9 @@ func (s *session) Read(p []byte) (int, error) {
 
 		// Bound this read attempt: if no bytes flow for stallTimeout the
 		// body context is cancelled, the read errors, and we resume.
-		s.stallCancel.Store(s.bodyCancel)
-		if s.stall == nil {
-			s.stall = time.AfterFunc(s.stallTimeout, s.stallFired)
-		} else {
-			s.stall.Reset(s.stallTimeout)
-		}
+		s.armStallLocked(s.bodyCancel, s.stallTimeout)
 		n, err := s.body.Read(p)
-		s.stall.Stop()
-		s.stallCancel.Store(noopCancel)
+		s.disarmStallLocked()
 		if n > len(p) {
 			// Every consumer copies through a buffer sized to len(p); a body
 			// that over-reports makes them slice past it. Drop the body and
@@ -301,7 +302,12 @@ func (s *session) Seek(offset int64, whence int) (int64, error) {
 		return next, nil
 	}
 	if s.body != nil && next > s.pos && next-s.pos <= sessionSeekDiscardMax {
-		if _, err := io.CopyN(io.Discard, s.body, next-s.pos); err != nil {
+		// The discard blocks on the body like a Read does, so it gets the
+		// same stall bound.
+		s.armStallLocked(s.bodyCancel, s.stallTimeout)
+		_, err := io.CopyN(io.Discard, s.body, next-s.pos)
+		s.disarmStallLocked()
+		if err != nil {
 			s.closeBodyLocked()
 		}
 	} else {
@@ -336,10 +342,29 @@ func (s *session) Close() error {
 
 func (s *session) connectLocked() error {
 	bctx, cancel := context.WithCancel(s.ctx)
+	// The stall watchdog only covered body reads, so an open that never got
+	// response headers blocked forever under s.mu: every later read of that
+	// range parked behind it, and only a restart cleared it. Cancelling bctx
+	// surfaces as a retryable error, so recoverStep and its resume budget
+	// take over as for a stalled read.
+	s.armStallLocked(cancel, s.connectTimeout)
 	body, err := s.t.open(bctx, s.pos)
+	s.disarmStallLocked()
 	if err != nil {
+		stalled := s.ctx.Err() == nil && bctx.Err() != nil
 		cancel()
+		if stalled {
+			err = link.NewRetryableError(
+				fmt.Errorf("transport open stalled after %s: %w", s.connectTimeout, err),
+				"connect_stalled")
+		}
 		return err
+	}
+	if bctx.Err() != nil {
+		// The watchdog fired just as open returned: the body is already dead.
+		_ = body.Close()
+		return link.NewRetryableError(
+			fmt.Errorf("transport open stalled after %s", s.connectTimeout), "connect_stalled")
 	}
 	s.body = body
 	if releaser, ok := body.(cachedRangeReleaser); ok {
@@ -363,6 +388,27 @@ func (s *session) closeBodyLocked() {
 // stallFired runs on the timer goroutine while a Read may be holding s.mu
 // across a blocking body read — so it must not lock; it only cancels the
 // current body context (or no-ops).
+// armStallLocked starts the watchdog for one blocking call: if it outlives d,
+// cancel runs. A zero or negative d leaves the call unbounded.
+func (s *session) armStallLocked(cancel context.CancelFunc, d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	s.stallCancel.Store(cancel)
+	if s.stall == nil {
+		s.stall = time.AfterFunc(d, s.stallFired)
+	} else {
+		s.stall.Reset(d)
+	}
+}
+
+func (s *session) disarmStallLocked() {
+	if s.stall != nil {
+		s.stall.Stop()
+	}
+	s.stallCancel.Store(noopCancel)
+}
+
 func (s *session) stallFired() {
 	if c, ok := s.stallCancel.Load().(context.CancelFunc); ok && c != nil {
 		c()

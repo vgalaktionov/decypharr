@@ -590,6 +590,75 @@ func TestSessionSeekDuringRecovery(t *testing.T) {
 	}
 }
 
+// An open that never returns (provider accepts the connection, never sends
+// headers) must be cut off by the connect watchdog and retried, not wedge
+// the session until the process restarts.
+func TestSessionConnectStallRecovers(t *testing.T) {
+	data := testPattern(4 << 10)
+	var opens atomic.Int32
+	tr := &scriptedTransport{
+		openFn: func(ctx context.Context, pos int64) (io.ReadCloser, error) {
+			if opens.Add(1) == 1 {
+				<-ctx.Done() // hung provider: only the watchdog can end this
+				return nil, link.ClassifyTransportError(ctx.Err())
+			}
+			return io.NopCloser(bytes.NewReader(data[pos:])), nil
+		},
+		recoverFn: func(ctx context.Context, err error, attempt int) error { return nil },
+	}
+	s := newSession(context.Background(), tr, int64(len(data)), 0)
+	s.connectTimeout = 50 * time.Millisecond
+	defer s.Close()
+
+	done := make(chan struct{})
+	var got []byte
+	var err error
+	go func() {
+		got, err = io.ReadAll(s)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("read still blocked on a hung open")
+	}
+	if err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+	if !bytes.Equal(got, data) {
+		t.Fatalf("got %d bytes, want %d", len(got), len(data))
+	}
+	if n := opens.Load(); n != 2 {
+		t.Fatalf("opens = %d, want 2", n)
+	}
+}
+
+// With every open hanging, the read must fail within the resume budget.
+func TestSessionConnectStallExhaustsBudget(t *testing.T) {
+	tr := &scriptedTransport{
+		openFn: func(ctx context.Context, pos int64) (io.ReadCloser, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+		recoverFn: func(ctx context.Context, err error, attempt int) error { return nil },
+	}
+	s := newSession(context.Background(), tr, 1<<10, 0)
+	s.connectTimeout = 20 * time.Millisecond
+	defer s.Close()
+
+	start := time.Now()
+	_, err := s.Read(make([]byte, 512))
+	if err == nil {
+		t.Fatal("expected an error from a permanently hung provider")
+	}
+	if !strings.Contains(err.Error(), "stalled") {
+		t.Fatalf("error should name the stall, got: %v", err)
+	}
+	if el := time.Since(start); el > 2*time.Second {
+		t.Fatalf("took %s to give up", el)
+	}
+}
+
 // scriptedTransport lets tests script open/recover behavior.
 type scriptedTransport struct {
 	openFn    func(ctx context.Context, pos int64) (io.ReadCloser, error)
