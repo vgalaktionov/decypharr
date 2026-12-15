@@ -94,7 +94,7 @@ func (h *Handler) StreamResponse(entry *storage.Entry, name string, size int64, 
 	// The wrapper struct hides w's ReaderFrom so io.CopyBuffer uses the
 	// pooled buffer instead of net/http's 32KB one.
 	bufPtr := streamCopyBufPool.Get().(*[]byte)
-	_, err = io.CopyBuffer(struct{ io.Writer }{w}, io.LimitReader(stream, length), *bufPtr)
+	_, err = io.CopyBuffer(struct{ io.Writer }{w}, io.LimitReader(newSlowGuardReader(stream, cancel), length), *bufPtr)
 	streamCopyBufPool.Put(bufPtr)
 	if err != nil {
 		return customerror.NewError(err, http.StatusInternalServerError, "server.internal_error", false, true)
