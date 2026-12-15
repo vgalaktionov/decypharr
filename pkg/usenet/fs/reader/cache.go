@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/rs/zerolog"
 
@@ -733,6 +734,9 @@ func (sc *SegmentCache) MarkFetching(segIdx int) bool {
 func (sc *SegmentCache) MarkFailed(segIdx int, err error) {
 	if segIdx < 0 || segIdx >= sc.segCount {
 		return
+	}
+	if seg := sc.GetSegment(segIdx); seg != nil {
+		missingArticles.add(seg.MessageID, err, time.Now())
 	}
 	sc.errors[segIdx].Store(&err)
 	sc.states[segIdx].Store(uint32(StateFailed))

@@ -265,6 +265,11 @@ func (sf *SegmentFetcher) doFetchAttempt(ctx context.Context, segIdx int, worklo
 	}
 
 	messageID := seg.MessageID
+	if err, ok := missingArticles.get(messageID, time.Now()); ok {
+		sf.stats.DownloadErrors.Add(1)
+		sf.cache.MarkFailed(segIdx, err)
+		return err
+	}
 	timeout := sf.config.DownloadTimeout
 	if timeout <= 0 {
 		timeout = 60 * time.Second
@@ -515,6 +520,13 @@ func (sf *SegmentFetcher) claimPrefetch(segIdx int) (prefetchClaim, bool) {
 	}
 	if !sf.cache.MarkFetching(segIdx) {
 		return prefetchClaim{}, false
+	}
+	if seg := sf.cache.GetSegment(segIdx); seg != nil {
+		if err, ok := missingArticles.get(seg.MessageID, time.Now()); ok {
+			sf.stats.DownloadErrors.Add(1)
+			sf.cache.MarkFailed(segIdx, err)
+			return prefetchClaim{}, false
+		}
 	}
 	promise := &fetchPromise{done: make(chan struct{})}
 	sf.inFlight[segIdx] = promise
