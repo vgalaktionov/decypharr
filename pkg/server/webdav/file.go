@@ -54,6 +54,10 @@ func (h *Handler) StreamResponse(entry *storage.Entry, name string, size int64, 
 		strings.HasPrefix(strings.ToLower(client), "rclone/") {
 		owner = manager.RewindOwnerDownstream
 	}
+	failKey := openFailKey(entry.InfoHash, name)
+	if msg, ok := recentOpenFails.get(failKey, time.Now()); ok {
+		return customerror.NewError(errRecentOpenFail(msg), http.StatusServiceUnavailable, "server.stream_open_failed", false, false)
+	}
 	// Opening the stream (link fetch, validation, first connect) gets a hard
 	// deadline. A throttled or stalled debrid API otherwise holds this request
 	// for many minutes (API retries x session resumes), the FUSE read behind it
@@ -65,7 +69,7 @@ func (h *Handler) StreamResponse(entry *storage.Entry, name string, size int64, 
 	stream, err := h.manager.OpenStreamWithRewindOwner(ctx, entry, name, start, client, owner)
 	if err != nil {
 		openTimer.Stop()
-		return customerror.NewError(openErr(err, ctx), http.StatusServiceUnavailable, "server.stream_open_failed", false, false)
+		return h.openFailed(failKey, openErr(err, ctx), r)
 	}
 	defer stream.Close()
 
@@ -73,13 +77,14 @@ func (h *Handler) StreamResponse(entry *storage.Entry, name string, size int64, 
 	// status instead of a dead 200.
 	if err := stream.Prime(); err != nil {
 		openTimer.Stop()
-		return customerror.NewError(openErr(err, ctx), http.StatusServiceUnavailable, "server.stream_open_failed", false, false)
+		return h.openFailed(failKey, openErr(err, ctx), r)
 	}
 	if !openTimer.Stop() {
 		// The deadline fired just as Prime returned; the context is gone.
 		return customerror.NewError(fmt.Errorf("stream open exceeded %s", StreamOpenTimeout), http.StatusServiceUnavailable, "server.stream_open_failed", false, false)
 	}
 
+	recentOpenFails.clear(failKey)
 	length := end - start + 1
 	w.Header().Set("Content-Type", utils.GetContentType(name))
 	w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
@@ -100,6 +105,15 @@ func (h *Handler) StreamResponse(entry *storage.Entry, name string, size int64, 
 		return customerror.NewError(err, http.StatusInternalServerError, "server.internal_error", false, true)
 	}
 	return nil
+}
+
+// openFailed remembers a failed open (unless the client itself went away) and
+// returns the 503 for it.
+func (h *Handler) openFailed(key string, err error, r *http.Request) error {
+	if r.Context().Err() == nil {
+		recentOpenFails.set(key, err, time.Now())
+	}
+	return customerror.NewError(err, http.StatusServiceUnavailable, "server.stream_open_failed", false, false)
 }
 
 // StreamOpenTimeout bounds how long a WebDAV GET may spend obtaining and
