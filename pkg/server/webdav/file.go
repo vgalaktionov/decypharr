@@ -79,32 +79,71 @@ func (h *Handler) StreamResponse(entry *storage.Entry, name string, size int64, 
 		openTimer.Stop()
 		return h.openFailed(failKey, openErr(err, ctx), r)
 	}
-	if !openTimer.Stop() {
-		// The deadline fired just as Prime returned; the context is gone.
-		return customerror.NewError(fmt.Errorf("stream open exceeded %s", StreamOpenTimeout), http.StatusServiceUnavailable, "server.stream_open_failed", false, false)
-	}
-
-	recentOpenFails.clear(failKey)
 	length := end - start + 1
-	w.Header().Set("Content-Type", utils.GetContentType(name))
-	w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
-	w.Header().Set("Accept-Ranges", "bytes")
-	statusCode := http.StatusOK
-	if start > 0 || end < size-1 {
-		statusCode = http.StatusPartialContent
-		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, size))
-	}
-	w.WriteHeader(statusCode)
-
-	// The wrapper struct hides w's ReaderFrom so io.CopyBuffer uses the
-	// pooled buffer instead of net/http's 32KB one.
 	bufPtr := streamCopyBufPool.Get().(*[]byte)
-	_, err = io.CopyBuffer(struct{ io.Writer }{w}, io.LimitReader(newSlowGuardReader(stream, cancel), length), *bufPtr)
-	streamCopyBufPool.Put(bufPtr)
+	defer streamCopyBufPool.Put(bufPtr)
+	opened := false
+	err = copyBody(w, io.LimitReader(newSlowGuardReader(stream, cancel), length), *bufPtr, func() error {
+		if !openTimer.Stop() {
+			// The deadline fired just as the first bytes arrived; the context is gone.
+			return fmt.Errorf("stream open exceeded %s", StreamOpenTimeout)
+		}
+		opened = true
+		recentOpenFails.clear(failKey)
+		w.Header().Set("Content-Type", utils.GetContentType(name))
+		w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
+		w.Header().Set("Accept-Ranges", "bytes")
+		statusCode := http.StatusOK
+		if start > 0 || end < size-1 {
+			statusCode = http.StatusPartialContent
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, size))
+		}
+		w.WriteHeader(statusCode)
+		return nil
+	})
+	if err != nil && !opened {
+		openTimer.Stop()
+		return h.openFailed(failKey, openErr(err, ctx), r)
+	}
 	if err != nil {
 		return customerror.NewError(err, http.StatusInternalServerError, "server.internal_error", false, true)
 	}
 	return nil
+}
+
+// copyBody copies body to w, calling commit (which writes the success headers)
+// only once the first bytes are in hand. Prime reads a single byte, so an
+// article missing just past it fails the whole first chunk; rclone takes a 2xx
+// that ends without a byte as neither progress nor error and retries it
+// forever, with the FUSE read behind it hung. A source that ends before its
+// first byte is an error.
+func copyBody(w io.Writer, body io.Reader, buf []byte, commit func() error) error {
+	n, readErr := 0, error(nil)
+	for n == 0 && readErr == nil {
+		n, readErr = body.Read(buf)
+	}
+	if n == 0 {
+		if readErr == io.EOF {
+			return io.ErrUnexpectedEOF
+		}
+		return readErr
+	}
+	if err := commit(); err != nil {
+		return err
+	}
+	if _, err := w.Write(buf[:n]); err != nil {
+		return err
+	}
+	if readErr == io.EOF {
+		return nil
+	}
+	if readErr != nil {
+		return readErr
+	}
+	// The wrapper struct hides w's ReaderFrom so io.CopyBuffer uses the
+	// pooled buffer instead of net/http's 32KB one.
+	_, err := io.CopyBuffer(struct{ io.Writer }{w}, body, buf)
+	return err
 }
 
 // openFailed remembers a failed open (unless the client itself went away) and
