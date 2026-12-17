@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/sirrobot01/decypharr/internal/config"
 )
@@ -110,6 +111,37 @@ func (s *Service) Queue(ctx context.Context, name string) ([]QueueSchema, error)
 	}
 }
 
+// unreadableMarkers are warnings the Arr gives when it could not read a
+// download's files: ffprobe timed out or the mount was not back yet. The file
+// is often fine, so these are checked again before a blocklist.
+var unreadableMarkers = []string{
+	"unable to determine if file is a sample",
+	"no files found are eligible",
+	"unexpected error processing file",
+}
+
+const (
+	// recheckInterval is how often the Arr is asked to evaluate an unreadable
+	// download again.
+	recheckInterval = 5 * time.Minute
+	// recheckGiveUp is how long a download may stay unreadable before the
+	// configured blocklist action runs.
+	recheckGiveUp = 30 * time.Minute
+)
+
+type recheckState struct {
+	firstSeen time.Time
+	lastCheck time.Time
+}
+
+type recheckDecision int
+
+const (
+	recheckWait recheckDecision = iota
+	recheckImported
+	recheckBlocklist
+)
+
 // CleanupQueue applies the configured cleanup rules to one instance's queue.
 func (s *Service) CleanupQueue(ctx context.Context, name string) error {
 	items, err := s.Queue(ctx, name)
@@ -120,19 +152,36 @@ func (s *Service) CleanupQueue(ctx context.Context, name string) error {
 	rules := config.Get().QueueCleanup.Rules
 	var blocklist, blocklistResearch []int
 	var manualImports []string
+	decisions := make(map[string]recheckDecision)
 	for _, item := range items {
-		switch resolveQueueAction(item, rules) {
+		action := resolveQueueAction(item, rules)
+		if (action == QueueActionBlocklist || action == QueueActionBlocklistResearch) && isUnreadable(item) {
+			// Sonarr lists a season pack once per episode, all sharing one downloadId.
+			decision, ok := decisions[item.DownloadId]
+			if !ok {
+				decision = s.recheckUnreadable(ctx, name, item)
+				decisions[item.DownloadId] = decision
+			}
+			if decision != recheckBlocklist {
+				continue
+			}
+		}
+		switch action {
 		case QueueActionBlocklist:
 			blocklist = append(blocklist, item.Id)
 		case QueueActionBlocklistResearch:
 			blocklistResearch = append(blocklistResearch, item.Id)
 		case QueueActionImport:
-			// Sonarr lists a season pack once per episode, all sharing one downloadId.
 			if !slices.Contains(manualImports, item.DownloadId) {
 				manualImports = append(manualImports, item.DownloadId)
 			}
 		}
+		if action == QueueActionBlocklist || action == QueueActionBlocklistResearch {
+			s.logger.Info().Str("arr", name).Str("action", string(action)).Str("title", item.Title).
+				Str("download_id", item.DownloadId).Str("reason", queueItemText(item)).Msg("Queue cleanup")
+		}
 	}
+	s.pruneRechecks(name, decisions)
 
 	if len(blocklistResearch) > 0 {
 		if err := s.removeQueueItems(ctx, name, blocklistResearch, false); err != nil {
@@ -152,6 +201,92 @@ func (s *Service) CleanupQueue(ctx context.Context, name string) error {
 	return nil
 }
 
+func isUnreadable(item QueueSchema) bool {
+	text := strings.ToLower(queueItemText(item))
+	for _, marker := range unreadableMarkers {
+		if strings.Contains(text, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// recheckUnreadable decides what to do with a download the Arr could not
+// read. Every recheckInterval it asks the Arr to evaluate the files again;
+// when they now pass without rejections, they are imported. Only a download
+// that stays unreadable for recheckGiveUp is blocklisted.
+func (s *Service) recheckUnreadable(ctx context.Context, name string, item QueueSchema) recheckDecision {
+	key := name + "/" + item.DownloadId
+	now := s.now()
+
+	s.recheckMu.Lock()
+	state, ok := s.rechecks[key]
+	if !ok {
+		state = &recheckState{firstSeen: now}
+		s.rechecks[key] = state
+	}
+	if now.Sub(state.firstSeen) >= recheckGiveUp {
+		delete(s.rechecks, key)
+		s.recheckMu.Unlock()
+		return recheckBlocklist
+	}
+	if !state.lastCheck.IsZero() && now.Sub(state.lastCheck) < recheckInterval {
+		s.recheckMu.Unlock()
+		return recheckWait
+	}
+	state.lastCheck = now
+	s.recheckMu.Unlock()
+
+	instance, err := s.instance(name)
+	if err != nil {
+		return recheckWait
+	}
+	candidates, err := s.manualImportCandidates(ctx, instance, item.DownloadId)
+	if err != nil || len(candidates) == 0 {
+		return recheckWait
+	}
+	for _, candidate := range candidates {
+		if len(candidate.Rejections) > 0 {
+			return recheckWait
+		}
+	}
+	if err := s.importCandidates(ctx, instance, item.DownloadId, candidates); err != nil {
+		s.logger.Error().Err(err).Str("arr", name).Str("title", item.Title).Msg("Queue cleanup: import after recheck failed")
+		return recheckWait
+	}
+	s.recheckMu.Lock()
+	delete(s.rechecks, key)
+	s.recheckMu.Unlock()
+	s.logger.Info().Str("arr", name).Str("title", item.Title).Str("download_id", item.DownloadId).
+		Msg("Queue cleanup: imported after recheck instead of blocklisting")
+	return recheckImported
+}
+
+// pruneRechecks forgets downloads that are no longer unreadable in the queue.
+func (s *Service) pruneRechecks(name string, current map[string]recheckDecision) {
+	prefix := name + "/"
+	s.recheckMu.Lock()
+	defer s.recheckMu.Unlock()
+	for key := range s.rechecks {
+		if strings.HasPrefix(key, prefix) {
+			if _, ok := current[strings.TrimPrefix(key, prefix)]; !ok {
+				delete(s.rechecks, key)
+			}
+		}
+	}
+}
+
+func queueItemText(item QueueSchema) string {
+	var builder strings.Builder
+	for _, message := range item.StatusMessages {
+		builder.WriteString(message.Title)
+		builder.WriteByte(' ')
+		builder.WriteString(strings.Join(message.Messages, " "))
+		builder.WriteByte(' ')
+	}
+	return strings.TrimSpace(builder.String())
+}
+
 // resolveQueueAction picks what to do with one queue item. Only failed items
 // and those flagged warning or error are considered, and the first matching
 // rule wins.
@@ -161,14 +296,7 @@ func resolveQueueAction(item QueueSchema, rules []config.QueueCleanupRule) Queue
 		return QueueActionNone
 	}
 
-	var builder strings.Builder
-	for _, message := range item.StatusMessages {
-		builder.WriteString(message.Title)
-		builder.WriteByte(' ')
-		builder.WriteString(strings.Join(message.Messages, " "))
-		builder.WriteByte(' ')
-	}
-	text := strings.ToLower(builder.String())
+	text := strings.ToLower(queueItemText(item))
 
 	for _, rule := range rules {
 		matched := false

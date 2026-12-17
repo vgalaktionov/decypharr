@@ -64,3 +64,76 @@ func TestCleanupQueuesWaitsAfterStart(t *testing.T) {
 		t.Fatal("cleanup did not run after the startup grace period")
 	}
 }
+
+// unreadableServer serves one queue item the Arr could not read, and a
+// manual import lookup that rejects its file while rejected is set.
+func unreadableServer(t *testing.T, rejected *atomic.Bool, imports, deletes *atomic.Int64) *httptest.Server {
+	t.Helper()
+	item := `{"id":7,"title":"Show.S01E01","status":"completed","trackedDownloadStatus":"warning","trackedDownloadState":"importPending","downloadId":"dl-1","statusMessages":[{"title":"Show.S01E01.mkv","messages":["No files found are eligible for import in /data/debrid/sonarr/Show.S01E01"]}]}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /api/v3/queue":
+			_, _ = fmt.Fprintf(w, `{"totalRecords":1,"records":[%s]}`, item)
+		case "GET /api/v3/manualimport":
+			rejections := `[]`
+			if rejected.Load() {
+				rejections = `[{"reason":"Unable to determine if file is a sample","type":"permanent"}]`
+			}
+			_, _ = fmt.Fprintf(w, `[{"path":"/data/debrid/sonarr/Show.S01E01/Show.S01E01.mkv","series":{"id":3},"seasonNumber":1,"episodes":[{"id":11}],"quality":{"quality":{"id":3}},"rejections":%s}]`, rejections)
+		case "POST /api/v3/command":
+			imports.Add(1)
+			_, _ = fmt.Fprint(w, `{"id":1,"name":"ManualImport","status":"queued"}`)
+		case "DELETE /api/v3/queue/bulk":
+			deletes.Add(1)
+			w.WriteHeader(http.StatusOK)
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+func TestCleanupQueueImportsUnreadableFileThatReadsNow(t *testing.T) {
+	var rejected atomic.Bool
+	var imports, deletes atomic.Int64
+	server := unreadableServer(t, &rejected, &imports, &deletes)
+
+	s := testService(Arr{Host: server.URL, Token: "secret", Type: Sonarr})
+	if err := s.CleanupQueue(t.Context(), "arr"); err != nil {
+		t.Fatal(err)
+	}
+	if imports.Load() != 1 || deletes.Load() != 0 {
+		t.Fatalf("imports=%d deletes=%d, want the file imported and nothing blocklisted", imports.Load(), deletes.Load())
+	}
+}
+
+func TestCleanupQueueBlocklistsUnreadableFileOnlyAfterGivingUp(t *testing.T) {
+	var rejected atomic.Bool
+	rejected.Store(true)
+	var imports, deletes atomic.Int64
+	server := unreadableServer(t, &rejected, &imports, &deletes)
+
+	s := testService(Arr{Host: server.URL, Token: "secret", Type: Sonarr})
+	start := time.Now()
+	clock := start
+	s.now = func() time.Time { return clock }
+
+	for _, step := range []time.Duration{0, time.Minute, recheckInterval, recheckGiveUp - time.Minute} {
+		clock = start.Add(step)
+		if err := s.CleanupQueue(t.Context(), "arr"); err != nil {
+			t.Fatal(err)
+		}
+		if deletes.Load() != 0 {
+			t.Fatalf("blocklisted after %s, before giving up", step)
+		}
+	}
+	clock = start.Add(recheckGiveUp)
+	if err := s.CleanupQueue(t.Context(), "arr"); err != nil {
+		t.Fatal(err)
+	}
+	if deletes.Load() != 1 || imports.Load() != 0 {
+		t.Fatalf("imports=%d deletes=%d, want one blocklist after %s", imports.Load(), deletes.Load(), recheckGiveUp)
+	}
+}

@@ -32,6 +32,12 @@ type Service struct {
 	// the debrid syncs are back, the Arrs report imports waiting on Decypharr
 	// as failed or unreadable, and cleanup would blocklist good releases.
 	cleanupFrom time.Time
+
+	// rechecks tracks queue items whose files the Arr could not read, keyed
+	// by arr name and download id (see recheckUnreadable).
+	recheckMu sync.Mutex
+	rechecks  map[string]*recheckState
+	now       func() time.Time
 }
 
 // startupCleanupGrace is how long after a start queue cleanup waits. The Arrs
@@ -43,6 +49,8 @@ func New() *Service {
 		arrs:        make(map[string]Arr),
 		logger:      logger.New("arr"),
 		cleanupFrom: time.Now().Add(startupCleanupGrace),
+		rechecks:    make(map[string]*recheckState),
+		now:         time.Now,
 		client: request.New(
 			request.WithTimeout(0),
 			request.WithMaxRetries(5),

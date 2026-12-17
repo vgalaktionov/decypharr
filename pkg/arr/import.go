@@ -73,20 +73,33 @@ func (s *Service) ManualImport(ctx context.Context, name, downloadID string) err
 	if err != nil {
 		return err
 	}
-
-	var candidates []ImportResponseSchema
-	query := url.Values{"downloadId": {downloadID}}
-	resp, err := s.get(ctx, instance, "api/v3/manualimport?"+query.Encode(), &candidates)
+	candidates, err := s.manualImportCandidates(ctx, instance, downloadID)
 	if err != nil {
-		return fmt.Errorf("manual import lookup: %w", err)
-	}
-	if err := expectStatus(resp, http.StatusOK); err != nil {
-		return fmt.Errorf("manual import lookup: %w", err)
+		return err
 	}
 	if len(candidates) == 0 {
 		return fmt.Errorf("manual import: no files found for download %q", downloadID)
 	}
+	return s.importCandidates(ctx, instance, downloadID, candidates)
+}
 
+// manualImportCandidates asks the Arr to evaluate a download's files again
+// (it probes them afresh) and returns them with any rejections.
+func (s *Service) manualImportCandidates(ctx context.Context, instance Arr, downloadID string) ([]ImportResponseSchema, error) {
+	var candidates []ImportResponseSchema
+	query := url.Values{"downloadId": {downloadID}}
+	resp, err := s.get(ctx, instance, "api/v3/manualimport?"+query.Encode(), &candidates)
+	if err != nil {
+		return nil, fmt.Errorf("manual import lookup: %w", err)
+	}
+	if err := expectStatus(resp, http.StatusOK); err != nil {
+		return nil, fmt.Errorf("manual import lookup: %w", err)
+	}
+	return candidates, nil
+}
+
+// importCandidates imports the files manualImportCandidates returned.
+func (s *Service) importCandidates(ctx context.Context, instance Arr, downloadID string, candidates []ImportResponseSchema) error {
 	files := make([]ManualImportFile, 0, len(candidates))
 	for _, candidate := range candidates {
 		if instance.Type == Radarr && candidate.Movie.Id <= 0 {
@@ -118,7 +131,7 @@ func (s *Service) ManualImport(ctx context.Context, name, downloadID string) err
 		})
 	}
 
-	_, err = s.command(ctx, instance, struct {
+	_, err := s.command(ctx, instance, struct {
 		Name       string             `json:"name"`
 		Files      []ManualImportFile `json:"files"`
 		ImportMode string             `json:"importMode"`
