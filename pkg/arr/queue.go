@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -246,20 +247,45 @@ func (s *Service) recheckUnreadable(ctx context.Context, name string, item Queue
 		return recheckWait
 	}
 	for _, candidate := range candidates {
-		if len(candidate.Rejections) > 0 {
+		// The lookup does not open the files: a symlink whose target is gone
+		// from the mount passes it and then fails the import.
+		if len(candidate.Rejections) > 0 || !fileReadable(candidate.Path, fileCheckTimeout) {
 			return recheckWait
 		}
 	}
+	// The download stays tracked: if the import fails after all, it is tried
+	// again after recheckInterval and blocklisted after recheckGiveUp. When it
+	// succeeds, the item leaves the queue and pruneRechecks forgets it.
 	if err := s.importCandidates(ctx, instance, item.DownloadId, candidates); err != nil {
 		s.logger.Error().Err(err).Str("arr", name).Str("title", item.Title).Msg("Queue cleanup: import after recheck failed")
 		return recheckWait
 	}
-	s.recheckMu.Lock()
-	delete(s.rechecks, key)
-	s.recheckMu.Unlock()
 	s.logger.Info().Str("arr", name).Str("title", item.Title).Str("download_id", item.DownloadId).
-		Msg("Queue cleanup: imported after recheck instead of blocklisting")
+		Msg("Queue cleanup: files read fine on recheck, asked the arr to import them")
 	return recheckImported
+}
+
+// fileCheckTimeout bounds the stat of a file on the debrid mount, which can
+// hang when the mount does.
+const fileCheckTimeout = 10 * time.Second
+
+// fileReadable reports whether path (usually a symlink into the debrid mount)
+// resolves to a non-empty file within timeout.
+func fileReadable(path string, timeout time.Duration) bool {
+	if path == "" {
+		return false
+	}
+	done := make(chan bool, 1)
+	go func() {
+		info, err := os.Stat(path)
+		done <- err == nil && info.Mode().IsRegular() && info.Size() > 0
+	}()
+	select {
+	case ok := <-done:
+		return ok
+	case <-time.After(timeout):
+		return false
+	}
 }
 
 // pruneRechecks forgets downloads that are no longer unreadable in the queue.

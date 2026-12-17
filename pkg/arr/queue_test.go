@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -67,7 +69,7 @@ func TestCleanupQueuesWaitsAfterStart(t *testing.T) {
 
 // unreadableServer serves one queue item the Arr could not read, and a
 // manual import lookup that rejects its file while rejected is set.
-func unreadableServer(t *testing.T, rejected *atomic.Bool, imports, deletes *atomic.Int64) *httptest.Server {
+func unreadableServer(t *testing.T, path string, rejected *atomic.Bool, imports, deletes *atomic.Int64) *httptest.Server {
 	t.Helper()
 	item := `{"id":7,"title":"Show.S01E01","status":"completed","trackedDownloadStatus":"warning","trackedDownloadState":"importPending","downloadId":"dl-1","statusMessages":[{"title":"Show.S01E01.mkv","messages":["No files found are eligible for import in /data/debrid/sonarr/Show.S01E01"]}]}`
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -79,7 +81,7 @@ func unreadableServer(t *testing.T, rejected *atomic.Bool, imports, deletes *ato
 			if rejected.Load() {
 				rejections = `[{"reason":"Unable to determine if file is a sample","type":"permanent"}]`
 			}
-			_, _ = fmt.Fprintf(w, `[{"path":"/data/debrid/sonarr/Show.S01E01/Show.S01E01.mkv","series":{"id":3},"seasonNumber":1,"episodes":[{"id":11}],"quality":{"quality":{"id":3}},"rejections":%s}]`, rejections)
+			_, _ = fmt.Fprintf(w, `[{"path":%q,"series":{"id":3},"seasonNumber":1,"episodes":[{"id":11}],"quality":{"quality":{"id":3}},"rejections":%s}]`, path, rejections)
 		case "POST /api/v3/command":
 			imports.Add(1)
 			_, _ = fmt.Fprint(w, `{"id":1,"name":"ManualImport","status":"queued"}`)
@@ -95,10 +97,21 @@ func unreadableServer(t *testing.T, rejected *atomic.Bool, imports, deletes *ato
 	return server
 }
 
+// readableFile returns the path of a non-empty file, standing in for a
+// symlink into the debrid mount.
+func readableFile(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "Show.S01E01.mkv")
+	if err := os.WriteFile(path, []byte("video"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 func TestCleanupQueueImportsUnreadableFileThatReadsNow(t *testing.T) {
 	var rejected atomic.Bool
 	var imports, deletes atomic.Int64
-	server := unreadableServer(t, &rejected, &imports, &deletes)
+	server := unreadableServer(t, readableFile(t), &rejected, &imports, &deletes)
 
 	s := testService(Arr{Host: server.URL, Token: "secret", Type: Sonarr})
 	if err := s.CleanupQueue(t.Context(), "arr"); err != nil {
@@ -113,7 +126,7 @@ func TestCleanupQueueBlocklistsUnreadableFileOnlyAfterGivingUp(t *testing.T) {
 	var rejected atomic.Bool
 	rejected.Store(true)
 	var imports, deletes atomic.Int64
-	server := unreadableServer(t, &rejected, &imports, &deletes)
+	server := unreadableServer(t, readableFile(t), &rejected, &imports, &deletes)
 
 	s := testService(Arr{Host: server.URL, Token: "secret", Type: Sonarr})
 	start := time.Now()
@@ -135,5 +148,64 @@ func TestCleanupQueueBlocklistsUnreadableFileOnlyAfterGivingUp(t *testing.T) {
 	}
 	if deletes.Load() != 1 || imports.Load() != 0 {
 		t.Fatalf("imports=%d deletes=%d, want one blocklist after %s", imports.Load(), deletes.Load(), recheckGiveUp)
+	}
+}
+
+func TestCleanupQueueDoesNotImportMissingFile(t *testing.T) {
+	// Sonarr's lookup lists a dangling symlink without a rejection; the
+	// import would fail with "File doesn't exist".
+	var rejected atomic.Bool
+	var imports, deletes atomic.Int64
+	missing := filepath.Join(t.TempDir(), "gone.mkv")
+	server := unreadableServer(t, missing, &rejected, &imports, &deletes)
+
+	s := testService(Arr{Host: server.URL, Token: "secret", Type: Sonarr})
+	start := time.Now()
+	clock := start
+	s.now = func() time.Time { return clock }
+	for _, step := range []time.Duration{0, recheckInterval, 2 * recheckInterval} {
+		clock = start.Add(step)
+		if err := s.CleanupQueue(t.Context(), "arr"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if imports.Load() != 0 || deletes.Load() != 0 {
+		t.Fatalf("imports=%d deletes=%d, want neither before giving up", imports.Load(), deletes.Load())
+	}
+	clock = start.Add(recheckGiveUp)
+	if err := s.CleanupQueue(t.Context(), "arr"); err != nil {
+		t.Fatal(err)
+	}
+	if deletes.Load() != 1 {
+		t.Fatalf("deletes=%d, want one blocklist after %s", deletes.Load(), recheckGiveUp)
+	}
+}
+
+func TestCleanupQueueRetriesAFailedImportOnlyEveryInterval(t *testing.T) {
+	// The import is asked for, but the item stays in the queue (the import
+	// failed): it must not be asked for again on every 10-second pass.
+	var rejected atomic.Bool
+	var imports, deletes atomic.Int64
+	server := unreadableServer(t, readableFile(t), &rejected, &imports, &deletes)
+
+	s := testService(Arr{Host: server.URL, Token: "secret", Type: Sonarr})
+	start := time.Now()
+	clock := start
+	s.now = func() time.Time { return clock }
+	for step := time.Duration(0); step < recheckInterval; step += 10 * time.Second {
+		clock = start.Add(step)
+		if err := s.CleanupQueue(t.Context(), "arr"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if imports.Load() != 1 {
+		t.Fatalf("imports=%d within one interval, want 1", imports.Load())
+	}
+	clock = start.Add(recheckGiveUp)
+	if err := s.CleanupQueue(t.Context(), "arr"); err != nil {
+		t.Fatal(err)
+	}
+	if deletes.Load() != 1 {
+		t.Fatalf("deletes=%d, want the still-stuck download blocklisted after %s", deletes.Load(), recheckGiveUp)
 	}
 }
