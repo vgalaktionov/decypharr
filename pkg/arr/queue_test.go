@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestCleanupQueueImportsEachDownloadOnce(t *testing.T) {
@@ -38,5 +39,28 @@ func TestCleanupQueueImportsEachDownloadOnce(t *testing.T) {
 	}
 	if got := lookups.Load(); got != 1 {
 		t.Fatalf("manual import lookups = %d, want 1", got)
+	}
+}
+
+func TestCleanupQueuesWaitsAfterStart(t *testing.T) {
+	// Right after a restart the Arrs report imports waiting on Decypharr as
+	// failed; cleanup must not blocklist them until the grace period is over.
+	var requests atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		_, _ = fmt.Fprint(w, `{"totalRecords":0,"records":[]}`)
+	}))
+	t.Cleanup(server.Close)
+
+	s := testService(Arr{Host: server.URL, Token: "secret", Type: Sonarr})
+	s.CleanupQueues(t.Context())
+	if got := requests.Load(); got != 0 {
+		t.Fatalf("cleanup ran %d requests during the startup grace period", got)
+	}
+
+	s.cleanupFrom = time.Now().Add(-time.Second)
+	s.CleanupQueues(t.Context())
+	if requests.Load() == 0 {
+		t.Fatal("cleanup did not run after the startup grace period")
 	}
 }

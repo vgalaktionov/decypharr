@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/rs/zerolog"
 	"github.com/sirrobot01/decypharr/internal/config"
@@ -27,12 +28,21 @@ type Service struct {
 	mutation *request.Client
 	logger   zerolog.Logger
 	cleanups singleflight.Group
+	// cleanupFrom holds off queue cleanup after a start. Until the mount and
+	// the debrid syncs are back, the Arrs report imports waiting on Decypharr
+	// as failed or unreadable, and cleanup would blocklist good releases.
+	cleanupFrom time.Time
 }
+
+// startupCleanupGrace is how long after a start queue cleanup waits. The Arrs
+// retry their imports every minute meanwhile.
+const startupCleanupGrace = 10 * time.Minute
 
 func New() *Service {
 	service := &Service{
-		arrs:   make(map[string]Arr),
-		logger: logger.New("arr"),
+		arrs:        make(map[string]Arr),
+		logger:      logger.New("arr"),
+		cleanupFrom: time.Now().Add(startupCleanupGrace),
 		client: request.New(
 			request.WithTimeout(0),
 			request.WithMaxRetries(5),
@@ -210,8 +220,12 @@ func (s *Service) ResolveType(ctx context.Context, name string) Type {
 }
 
 // CleanupQueues runs the configured queue cleanup rules against every
-// instance, one run per instance at a time.
+// instance, one run per instance at a time, from startupCleanupGrace after
+// the service was created.
 func (s *Service) CleanupQueues(ctx context.Context) {
+	if time.Now().Before(s.cleanupFrom) {
+		return
+	}
 	var wg sync.WaitGroup
 	for _, instance := range s.All() {
 		// Prowlarr manages indexers and has no download queue.
