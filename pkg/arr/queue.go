@@ -130,6 +130,28 @@ const (
 	recheckGiveUp = 30 * time.Minute
 )
 
+// maxImportAttempts bounds the "import" action for one download. Sonarr can
+// import a season pack it matched by ID and still leave the download in its
+// queue as importBlocked, so importing it again every pass replaced the same
+// files every 10 seconds (about 5,000 imports in three hours on 2026-12-18).
+// The action now runs at most once per recheckInterval, and after
+// maxImportAttempts the item is dropped from the queue, kept in the client and
+// not blocklisted: its files are imported, or a person has to look anyway.
+const maxImportAttempts = 3
+
+type importState struct {
+	attempts int
+	last     time.Time
+}
+
+type importDecision int
+
+const (
+	importWait importDecision = iota
+	importNow
+	importGiveUp
+)
+
 type recheckState struct {
 	firstSeen time.Time
 	lastCheck time.Time
@@ -153,6 +175,7 @@ func (s *Service) CleanupQueue(ctx context.Context, name string) error {
 	rules := config.Get().QueueCleanup.Rules
 	var blocklist, blocklistResearch []int
 	var manualImports []string
+	importItems := make(map[string][]int)
 	decisions := make(map[string]recheckDecision)
 	for _, item := range items {
 		action := resolveQueueAction(item, rules)
@@ -176,6 +199,7 @@ func (s *Service) CleanupQueue(ctx context.Context, name string) error {
 			if !slices.Contains(manualImports, item.DownloadId) {
 				manualImports = append(manualImports, item.DownloadId)
 			}
+			importItems[item.DownloadId] = append(importItems[item.DownloadId], item.Id)
 		}
 		if action == QueueActionBlocklist || action == QueueActionBlocklistResearch {
 			s.logger.Info().Str("arr", name).Str("action", string(action)).Str("title", item.Title).
@@ -194,12 +218,61 @@ func (s *Service) CleanupQueue(ctx context.Context, name string) error {
 			s.logger.Error().Err(err).Str("arr", name).Msg("Queue cleanup: blocklist failed")
 		}
 	}
+	var drop []int
 	for _, downloadID := range manualImports {
-		if err := s.ManualImport(ctx, name, downloadID); err != nil {
-			s.logger.Error().Err(err).Str("arr", name).Msg("Queue cleanup: manual import failed")
+		switch s.decideImport(name, downloadID) {
+		case importNow:
+			if err := s.ManualImport(ctx, name, downloadID); err != nil {
+				s.logger.Error().Err(err).Str("arr", name).Msg("Queue cleanup: manual import failed")
+			}
+		case importGiveUp:
+			drop = append(drop, importItems[downloadID]...)
+			s.logger.Info().Str("arr", name).Str("download_id", downloadID).
+				Msg("Queue cleanup: still in the queue after repeated imports, dropping it from the queue (kept in the client, not blocklisted)")
+		}
+	}
+	s.pruneImports(name, manualImports)
+	if len(drop) > 0 {
+		if err := s.removeQueue(ctx, name, drop, false, false, true); err != nil {
+			s.logger.Error().Err(err).Str("arr", name).Msg("Queue cleanup: dropping looping imports failed")
 		}
 	}
 	return nil
+}
+
+// decideImport rate-limits the import action for one download.
+func (s *Service) decideImport(name, downloadID string) importDecision {
+	key := name + "/" + downloadID
+	now := s.now()
+	s.recheckMu.Lock()
+	defer s.recheckMu.Unlock()
+	state, ok := s.imports[key]
+	if !ok {
+		s.imports[key] = &importState{attempts: 1, last: now}
+		return importNow
+	}
+	if now.Sub(state.last) < recheckInterval {
+		return importWait
+	}
+	if state.attempts >= maxImportAttempts {
+		delete(s.imports, key)
+		return importGiveUp
+	}
+	state.attempts++
+	state.last = now
+	return importNow
+}
+
+// pruneImports forgets downloads that no longer ask for an import.
+func (s *Service) pruneImports(name string, current []string) {
+	prefix := name + "/"
+	s.recheckMu.Lock()
+	defer s.recheckMu.Unlock()
+	for key := range s.imports {
+		if strings.HasPrefix(key, prefix) && !slices.Contains(current, strings.TrimPrefix(key, prefix)) {
+			delete(s.imports, key)
+		}
+	}
 }
 
 func isUnreadable(item QueueSchema) bool {
@@ -349,13 +422,18 @@ func resolveQueueAction(item QueueSchema, rules []config.QueueCleanupRule) Queue
 // removeQueueItems blocklists and removes queue items. skipRedownload keeps the
 // Arr from searching for a replacement.
 func (s *Service) removeQueueItems(ctx context.Context, name string, ids []int, skipRedownload bool) error {
+	return s.removeQueue(ctx, name, ids, true, true, skipRedownload)
+}
+
+// removeQueue removes queue items, optionally from the client and blocklisted.
+func (s *Service) removeQueue(ctx context.Context, name string, ids []int, removeFromClient, blocklist, skipRedownload bool) error {
 	instance, err := s.instance(name)
 	if err != nil {
 		return err
 	}
 	query := url.Values{
-		"removeFromClient": {"true"},
-		"blocklist":        {"true"},
+		"removeFromClient": {strconv.FormatBool(removeFromClient)},
+		"blocklist":        {strconv.FormatBool(blocklist)},
 		"skipRedownload":   {strconv.FormatBool(skipRedownload)},
 		"changeCategory":   {"false"},
 	}

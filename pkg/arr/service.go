@@ -37,7 +37,9 @@ type Service struct {
 	// by arr name and download id (see recheckUnreadable).
 	recheckMu sync.Mutex
 	rechecks  map[string]*recheckState
-	now       func() time.Time
+	// imports rate-limits the "import" cleanup action, keyed like rechecks.
+	imports map[string]*importState
+	now     func() time.Time
 }
 
 // startupCleanupGrace is how long after a start queue cleanup waits. The Arrs
@@ -50,6 +52,7 @@ func New() *Service {
 		logger:      logger.New("arr"),
 		cleanupFrom: time.Now().Add(startupCleanupGrace),
 		rechecks:    make(map[string]*recheckState),
+		imports:     make(map[string]*importState),
 		now:         time.Now,
 		client: request.New(
 			request.WithTimeout(0),
