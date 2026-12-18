@@ -1,11 +1,14 @@
 package manager
 
 import (
+	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/sirrobot01/decypharr/internal/config"
 	debridTypes "github.com/sirrobot01/decypharr/pkg/debrid/types"
 	"github.com/sirrobot01/decypharr/pkg/storage"
@@ -99,5 +102,20 @@ func TestQueueDeleteStalledRemovesStuckQueuedEntries(t *testing.T) {
 				t.Fatalf("removed = %v, want %v", removed, tc.removed)
 			}
 		})
+	}
+}
+
+func TestFileDeleteIgnoresNameTooLong(t *testing.T) {
+	// A release name longer than the filesystem allows was never created, so
+	// deleting its files must not fail (Sonarr's queue removal got HTTP 500).
+	q := &Queue{running: xsync.NewMap[string, context.CancelCauseFunc]()}
+	cleaned := false
+	cleanup := q.wrapCleanupWithFileDelete(func(*storage.Entry) error { cleaned = true; return nil })
+	entry := &storage.Entry{InfoHash: "abc", SavePath: t.TempDir(), Name: strings.Repeat("x", 300) + ".mkv"}
+	if err := cleanup(entry); err != nil {
+		t.Fatalf("cleanup: %v", err)
+	}
+	if !cleaned {
+		t.Fatal("the rest of the cleanup did not run")
 	}
 }

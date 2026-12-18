@@ -8,6 +8,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -138,7 +139,10 @@ func (q *Queue) deleteEntryFiles(entry *storage.Entry) error {
 func (q *Queue) wrapCleanupWithFileDelete(cleanup func(t *storage.Entry) error) func(*storage.Entry) error {
 	return func(entry *storage.Entry) error {
 		q.stopRunning(entry.InfoHash)
-		if err := q.deleteEntryFiles(entry); err != nil {
+		// A name longer than the filesystem allows was never created on disk,
+		// so there is nothing to delete; failing here kept the entry forever
+		// and made every queue removal by the Arr fail with HTTP 500.
+		if err := q.deleteEntryFiles(entry); err != nil && !errors.Is(err, syscall.ENAMETOOLONG) {
 			return err
 		}
 		if cleanup != nil {
