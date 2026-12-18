@@ -398,7 +398,8 @@ func queueItemText(item QueueSchema) string {
 // rule wins.
 func resolveQueueAction(item QueueSchema, rules []config.QueueCleanupRule) QueueAction {
 	status := strings.ToLower(item.TrackedDownloadStatus)
-	if !strings.EqualFold(item.Status, "failed") && status != "warning" && status != "error" {
+	// A client error leaves trackedDownloadStatus "ok" with only errorMessage set.
+	if !strings.EqualFold(item.Status, "failed") && status != "warning" && status != "error" && item.ErrorMessage == "" {
 		return QueueActionNone
 	}
 

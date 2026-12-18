@@ -271,7 +271,8 @@ func TestCleanupQueueImportActionIsRateLimitedThenDropped(t *testing.T) {
 }
 
 func TestResolveQueueActionMatchesClientError(t *testing.T) {
-	item := QueueSchema{Status: "warning", TrackedDownloadStatus: "warning", ErrorMessage: "qBittorrent is reporting an error"}
+	// As Sonarr reports it: status warning, tracked status ok, no status messages.
+	item := QueueSchema{Status: "warning", TrackedDownloadStatus: "ok", TrackedDownloadState: "downloading", ErrorMessage: "qBittorrent is reporting an error"}
 	rules := []config.QueueCleanupRule{{Match: "qBittorrent is reporting an error", Action: "blacklist"}}
 	if got := resolveQueueAction(item, rules); got != QueueActionBlocklist {
 		t.Fatalf("action = %q, want %q", got, QueueActionBlocklist)
