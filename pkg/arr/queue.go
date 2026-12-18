@@ -44,6 +44,9 @@ type QueueSchema struct {
 		Title    string   `json:"title"`
 		Messages []string `json:"messages"`
 	} `json:"statusMessages"`
+	// ErrorMessage holds the client's error ("qBittorrent is reporting an
+	// error"), which the Arr does not repeat in StatusMessages.
+	ErrorMessage                        string `json:"errorMessage"`
 	DownloadId                          string `json:"downloadId"`
 	Protocol                            string `json:"protocol"`
 	DownloadClient                      string `json:"downloadClient"`
@@ -377,6 +380,10 @@ func (s *Service) pruneRechecks(name string, current map[string]recheckDecision)
 
 func queueItemText(item QueueSchema) string {
 	var builder strings.Builder
+	if item.ErrorMessage != "" {
+		builder.WriteString(item.ErrorMessage)
+		builder.WriteByte(' ')
+	}
 	for _, message := range item.StatusMessages {
 		builder.WriteString(message.Title)
 		builder.WriteByte(' ')

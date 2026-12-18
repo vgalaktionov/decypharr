@@ -2,6 +2,8 @@ package arr
 
 import (
 	"fmt"
+
+	"github.com/sirrobot01/decypharr/internal/config"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -265,5 +267,13 @@ func TestCleanupQueueImportActionIsRateLimitedThenDropped(t *testing.T) {
 		if !strings.Contains(deleteQuery, want) {
 			t.Fatalf("drop query %q lacks %s", deleteQuery, want)
 		}
+	}
+}
+
+func TestResolveQueueActionMatchesClientError(t *testing.T) {
+	item := QueueSchema{Status: "warning", TrackedDownloadStatus: "warning", ErrorMessage: "qBittorrent is reporting an error"}
+	rules := []config.QueueCleanupRule{{Match: "qBittorrent is reporting an error", Action: "blacklist"}}
+	if got := resolveQueueAction(item, rules); got != QueueActionBlocklist {
+		t.Fatalf("action = %q, want %q", got, QueueActionBlocklist)
 	}
 }
