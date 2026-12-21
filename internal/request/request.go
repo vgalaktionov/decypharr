@@ -170,6 +170,14 @@ func (c *Client) Get(url string) (*http.Response, error) {
 	return c.Do(req)
 }
 
+type retryVetoKey struct{}
+
+// WithRetryVeto lets a provider distinguish a permanent limit from a transient
+// response with the same status. The callback may consume the body on veto.
+func WithRetryVeto(ctx context.Context, veto func(*http.Response) bool) context.Context {
+	return context.WithValue(ctx, retryVetoKey{}, veto)
+}
+
 // retryAfterBackoff extends DefaultBackoff with Retry-After header support.
 // When a 429 response carries a Retry-After header decypharr waits exactly as
 // long as the server requests instead of using jittered exponential backoff.
@@ -276,6 +284,9 @@ func New(options ...ClientOption) *Client {
 		// Check for retryable status codes (only if resp is not nil)
 		if resp != nil {
 			if _, ok := client.retryableStatus[resp.StatusCode]; ok {
+				if veto, ok := ctx.Value(retryVetoKey{}).(func(*http.Response) bool); ok && veto(resp) {
+					return false, nil
+				}
 				return true, nil
 			}
 		}

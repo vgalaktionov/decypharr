@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -15,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	json "github.com/bytedance/sonic"
@@ -50,6 +53,7 @@ type Torbox struct {
 	downloadPresentCache  sync.Map
 	downloadPresentMu     sync.Mutex
 	downloadPresentLoaded bool
+	quotaUntil            atomic.Int64
 }
 
 func New(dc config.Debrid, ratelimits map[string]ratelimit.Limiter) (*Torbox, error) {
@@ -205,6 +209,9 @@ func (tb *Torbox) doPostJSON(endpoint string, payload any, result any) (*http.Re
 }
 
 func (tb *Torbox) IsAvailable(hashes []string) (map[string]bool, error) {
+	if tb.quotaPaused() {
+		return map[string]bool{}, nil
+	}
 	result := make(map[string]bool)
 
 	for i := 0; i < len(hashes); i += 100 {
@@ -248,6 +255,9 @@ func (tb *Torbox) IsAvailable(hashes []string) (map[string]bool, error) {
 }
 
 func (tb *Torbox) SubmitMagnet(torrent *types.Torrent) (*types.Torrent, error) {
+	if tb.quotaPaused() {
+		return nil, errDailyQuota
+	}
 	var data AddMagnetResponse
 
 	formData := map[string]string{
@@ -510,7 +520,48 @@ func (tb *Torbox) DeleteTorrent(torrentId string) error {
 	return nil
 }
 
+var errDailyQuota = errors.New("TorBox daily bandwidth exhausted")
+
+// The external monitor renews a short lease only on confirmed exhaustion.
+// A crashed monitor cannot leave TorBox permanently disabled.
+func (tb *Torbox) quotaPaused() bool {
+	now := time.Now().Unix()
+	if tb.quotaUntil.Load() > now {
+		return true
+	}
+	path := os.Getenv("TORBOX_QUOTA_FILE")
+	if path == "" {
+		return false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	until, err := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64)
+	return err == nil && until > now
+}
+
+// Only requestdl uses this veto. Normal rate limits keep Retry-After.
+func (tb *Torbox) dailyQuota(resp *http.Response) bool {
+	if resp.StatusCode != http.StatusTooManyRequests {
+		return false
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 8192))
+	var result struct {
+		Error string `json:"error"`
+	}
+	if err != nil || json.Unmarshal(body, &result) != nil || result.Error != "DAILY_BANDWIDTH_LIMIT_EXCEEDED" {
+		return false
+	}
+	tb.quotaUntil.Store(time.Now().Add(5 * time.Minute).Unix())
+	tb.logger.Warn().Msg("TorBox daily bandwidth exhausted, pausing submissions and link requests for 5 minutes")
+	return true
+}
+
 func (tb *Torbox) GetDownloadLink(ctx context.Context, id string, file *types.File) (types.DownloadLink, error) {
+	if tb.quotaPaused() {
+		return types.DownloadLink{}, errDailyQuota
+	}
 	return tb.accountsManager.GetDownloadLink(ctx, id, file, tb.fetchDownloadLink)
 }
 
@@ -532,12 +583,16 @@ func (tb *Torbox) fetchDownloadLink(ctx context.Context, account *account.Accoun
 		client = tb.client
 	}
 	var res DownloadLinksResponse
+	ctx = request.WithRetryVeto(ctx, tb.dailyQuota)
 	resp, err := tb.doGetWithClient(ctx, client, "/api/torrents/requestdl", map[string]string{
 		"token":      account.Token,
 		"torrent_id": id,
 		"file_id":    file.Id,
 		"redirect":   "false",
 	}, &res)
+	if tb.quotaPaused() {
+		return types.DownloadLink{}, errDailyQuota
+	}
 	if err == nil && resp.StatusCode == http.StatusOK && res.Success && res.Data != nil && strings.HasPrefix(*res.Data, "http") {
 		downloadURL = *res.Data
 	} else {
