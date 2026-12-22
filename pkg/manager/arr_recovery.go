@@ -2,6 +2,7 @@ package manager
 
 import (
 	"errors"
+	"os"
 	"slices"
 
 	"github.com/sirrobot01/decypharr/pkg/arr/reacquire"
@@ -45,6 +46,11 @@ func (m *Manager) lookupArrBinding(entryID, fileID string) (reacquire.Binding, b
 }
 
 func (m *Manager) submitStreamReacquire(entryID, fileID string) {
+	// NNTP 430 can be transient. Keep the read error but avoid asking the
+	// Arr to remove an existing library file from a single failed probe.
+	if os.Getenv("DISABLE_NZB_STREAM_REACQUIRE") == "1" {
+		return
+	}
 	recovery := m.recoveryService()
 	if recovery == nil || entryID == "" || fileID == "" {
 		return

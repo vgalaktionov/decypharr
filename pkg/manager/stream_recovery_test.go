@@ -254,3 +254,25 @@ func TestStreamReacquireWaitsForArrBinding(t *testing.T) {
 }
 
 var _ DirectReader = missingArticleReader{}
+
+func TestMissingArticleCanFailWithoutRemovingLibraryFile(t *testing.T) {
+	t.Setenv("DISABLE_NZB_STREAM_REACQUIRE", "1")
+	synctest.Test(t, func(t *testing.T) {
+		recovery := &fakeArrRecovery{
+			binding: reacquire.Binding{EntryID: "nzb-1", EntryFileID: "file-1"},
+			started: make(chan struct{}),
+		}
+		m := &Manager{activeStreams: xsync.NewMap[string, *ActiveStream]()}
+		m.SetArrRecovery(recovery)
+		transport := &usenetTransport{size: 4096, openFile: func(context.Context) (DirectReader, error) { return missingArticleReader{}, nil }, onArticleNotFound: func() { m.submitStreamReacquire("nzb-1", "file-1") }}
+		stream := newSession(t.Context(), transport, 4096, 0)
+		defer stream.Close()
+		if err := stream.Prime(); !customerror.IsArticleNotFoundError(err) {
+			t.Fatalf("missing read error: %v", err)
+		}
+		synctest.Wait()
+		if recovery.calls.Load() != 0 {
+			t.Fatal("unexpected Arr reacquisition")
+		}
+	})
+}
