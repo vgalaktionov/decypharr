@@ -55,6 +55,11 @@ func (h *Handler) StreamResponse(entry *storage.Entry, name string, size int64, 
 		owner = manager.RewindOwnerDownstream
 	}
 	failKey := openFailKey(entry.InfoHash, name)
+	small := r.Header.Get("X-Decypharr-Probe") == "65536" && end-start+1 == 65536 && entry.ActiveProvider == "torbox"
+	// A CDN rejecting a small request must not deny normal playback.
+	if small {
+		failKey = "probe:" + failKey
+	}
 	if msg, ok := recentOpenFails.get(failKey, time.Now()); ok {
 		return customerror.NewError(errRecentOpenFail(msg), http.StatusServiceUnavailable, "server.stream_open_failed", false, false)
 	}
@@ -72,6 +77,7 @@ func (h *Handler) StreamResponse(entry *storage.Entry, name string, size int64, 
 		return h.openFailed(failKey, openErr(err, ctx), r)
 	}
 	defer stream.Close()
+	probe := small && manager.LimitHealthProbe(stream)
 
 	// Fast-fail before headers: an unreachable link becomes a proper error
 	// status instead of a dead 200.
@@ -89,6 +95,9 @@ func (h *Handler) StreamResponse(entry *storage.Entry, name string, size int64, 
 			return fmt.Errorf("stream open exceeded %s", StreamOpenTimeout)
 		}
 		opened = true
+		if probe {
+			w.Header().Set("X-Decypharr-Probe", "65536")
+		}
 		recentOpenFails.clear(failKey)
 		w.Header().Set("Content-Type", utils.GetContentType(name))
 		w.Header().Set("Content-Length", strconv.FormatInt(length, 10))

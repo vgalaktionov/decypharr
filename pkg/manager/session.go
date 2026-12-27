@@ -413,9 +413,30 @@ type httpTransport struct {
 	// file-relative.
 	base  int64
 	limit int64
+	probe bool
 
 	mu   sync.Mutex
 	last types.DownloadLink
+}
+
+// LimitHealthProbe narrows a newly opened, unprimed HTTP session to
+// exactly one sample. Resumes retain the same exclusive end, including
+// for files that are slices of a larger link.
+func LimitHealthProbe(stream StreamReader) bool {
+	s, ok := stream.(*session)
+	if !ok {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t, ok := s.t.(*httpTransport)
+	if !ok || s.body != nil || s.closed || s.size-s.pos < 65536 {
+		return false
+	}
+	s.size = s.pos + 65536
+	t.limit = s.size
+	t.probe = true
+	return true
 }
 
 // Upstream reads use bounded Range windows instead of "bytes=N-". Some
@@ -487,6 +508,10 @@ func (t *httpTransport) open(ctx context.Context, pos int64) (io.ReadCloser, err
 	}
 	switch {
 	case resp.StatusCode == http.StatusPartialContent:
+		if t.probe && !strings.HasPrefix(resp.Header.Get("Content-Range"), fmt.Sprintf("bytes %d-%d/", absStart, winEnd-1)) {
+			resp.Body.Close()
+			return nil, link.NewPermanentError(errors.New("unexpected health probe range"), "range_mismatch")
+		}
 		if hardEnd < 0 {
 			hardEnd = contentRangeTotal(resp.Header)
 		}

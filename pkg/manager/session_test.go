@@ -603,3 +603,45 @@ func (t *scriptedTransport) open(ctx context.Context, pos int64) (io.ReadCloser,
 func (t *scriptedTransport) recover(ctx context.Context, err error, attempt int) error {
 	return t.recoverFn(ctx, err, attempt)
 }
+
+func TestHealthProbeUpstreamRange(t *testing.T) {
+	for _, tc := range []struct {
+		probe               bool
+		start, base, length int64
+	}{
+		{false, 0, 0, windowMin}, {true, 0, 0, 65536}, {true, 1234567, 91, 65536}, {true, 2*windowMin - 65536, 0, 65536},
+	} {
+		start := tc.base + tc.start
+		end := start + tc.length - 1
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if got := r.Header.Get("Range"); got != fmt.Sprintf("bytes=%d-%d", start, end) {
+				t.Errorf("unexpected range %s", got)
+			}
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, 3*windowMin))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(make([]byte, 65536))
+		}))
+		var url atomic.Value
+		url.Store(srv.URL)
+		tr := testTransport(srv.Client(), &url, nil, nil)
+		tr.base = tc.base
+		if tc.base > 0 {
+			tr.limit = 2 * windowMin
+		}
+		s := newSession(context.Background(), tr, 2*windowMin, tc.start)
+		if tc.probe && !LimitHealthProbe(s) {
+			t.Fatal("probe not bounded")
+		}
+		if err := s.Prime(); err != nil {
+			t.Fatal(err)
+		}
+		if tc.probe {
+			data, err := io.ReadAll(s)
+			if err != nil || len(data) != 65536 {
+				t.Fatalf("probe got %d: %v", len(data), err)
+			}
+		}
+		s.Close()
+		srv.Close()
+	}
+}
