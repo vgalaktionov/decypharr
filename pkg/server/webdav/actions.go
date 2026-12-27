@@ -7,10 +7,12 @@ import (
 	"net/http"
 	"path"
 	"path/filepath"
+	"strconv"
 
 	"github.com/sirrobot01/decypharr/internal/customerror"
 	"github.com/sirrobot01/decypharr/internal/utils"
 	"github.com/sirrobot01/decypharr/pkg/manager"
+	"github.com/sirrobot01/decypharr/pkg/storage"
 )
 
 func (h *Handler) handlePropfind(current *manager.FileInfo, children []manager.FileInfo, w http.ResponseWriter, r *http.Request) {
@@ -41,7 +43,39 @@ func (h *Handler) handleDelete(current *manager.FileInfo, w http.ResponseWriter,
 	w.WriteHeader(http.StatusNoContent) // 204 No Content
 }
 
+// placementIDs never returns a download URL or an account credential.
+func placementIDs(e *storage.Entry, name string, size int64) string {
+	if e == nil || e.ActiveProvider != "torbox" {
+		return ""
+	}
+	p, f := e.Providers[e.ActiveProvider], e.Files[name]
+	if p == nil || p.RemovedAt != nil || f == nil || f.Deleted || f.Size != size || f.ByteRange != nil {
+		return ""
+	}
+	pf := p.Files[name]
+	if pf == nil || pf.Link != "torbox://"+p.ID+"/"+pf.Id {
+		return ""
+	}
+	tid, err := strconv.ParseUint(p.ID, 10, 64)
+	if err != nil || tid == 0 {
+		return ""
+	}
+	fid, err := strconv.ParseUint(pf.Id, 10, 64)
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf("%d/%d", tid, fid)
+}
+
 func (h *Handler) handleHead(entry *manager.FileInfo, w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("X-Decypharr-Placement") == "torbox" && !entry.IsDir() && entry.IsRemote() {
+		w.Header().Set("Cache-Control", "no-store")
+		if e, err := h.manager.GetEntryByName(entry.Parent(), entry.Name()); err == nil {
+			if ids := placementIDs(e, entry.Name(), entry.Size()); ids != "" {
+				w.Header().Set("X-Decypharr-Placement", ids)
+			}
+		}
+	}
 	w.Header().Set("Content-Type", utils.GetContentType(entry.Name()))
 	w.Header().Set("Content-Length", fmt.Sprintf("%d", entry.Size()))
 	w.Header().Set("Last-Modified", entry.ModTime().UTC().Format(http.TimeFormat))
