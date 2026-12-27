@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/rs/zerolog"
@@ -126,6 +127,9 @@ func (s *Service) fetchAndValidate(ctx context.Context, entry *storage.Entry, fi
 	// Is link already validated
 	// Check if we've already validated this link
 	if validationErr, exists := s.validated.Load(link.DownloadLink); exists {
+		if link.Debrid == "torbox" {
+			s.logger.Debug().Bool("valid", validationErr == nil).Dur("age", time.Since(link.Generated)).Msg("TorBox validation cache hit")
+		}
 		if validationErr == nil {
 			return link, nil // Already validated successfully
 		}
@@ -399,6 +403,15 @@ func (s *Service) validateLink(ctx context.Context, link *types.DownloadLink) er
 	}
 
 	errorCode := resp.Header.Get("X-Error")
+	// A CDN HEAD is a test of a temporary URL, not a lookup of the
+	// account torrent. Let the existing singleflight refresh it once.
+	// The session checks the actual range before WebDAV commits headers.
+	if link.Debrid == "torbox" {
+		s.logger.Debug().Int("status", resp.StatusCode).Dur("age", time.Since(link.Generated)).Msg("TorBox HEAD failed")
+		if resp.StatusCode == http.StatusNotFound && (errorCode == "" || errorCode == "404") && resp.Request.URL.Hostname() != "api.torbox.app" {
+			return ClassifyStreamStatus(resp.StatusCode, resp.Header)
+		}
+	}
 	if errorCode == "" {
 		errorCode = strconv.Itoa(resp.StatusCode)
 	}
@@ -453,7 +466,11 @@ func (s *Service) invalidateAndRefetch(ctx context.Context, entry *storage.Entry
 
 	_ = client.DeleteLink(link) // This might fail, doesnt matter
 
-	return s.fetchLink(ctx, entry, link.Filename, attempt)
+	fresh, err := s.fetchLink(ctx, entry, link.Filename, attempt)
+	if link.Debrid == "torbox" {
+		s.logger.Debug().Bool("success", err == nil).Bool("changed", err == nil && fresh.DownloadLink != link.DownloadLink).Msg("TorBox link refresh")
+	}
+	return fresh, err
 }
 
 // Clear removes all validation tracking entries
