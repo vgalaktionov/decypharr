@@ -155,11 +155,15 @@ func Decode(reader io.Reader) (*Manifest, error) {
 }
 
 func appendRawFile(manifest *Manifest, fileBySubject map[string]int, raw rawFile) {
-	if index, ok := fileBySubject[raw.Subject]; ok {
-		manifest.Files[index].Segments = append(manifest.Files[index].Segments, raw.Segments...)
-		return
+	// Obfuscated NZBs can omit the subject on every volume. Their segment
+	// numbers restart at one, and only the individual yEnc headers identify them.
+	if strings.TrimSpace(raw.Subject) != "" {
+		if index, ok := fileBySubject[raw.Subject]; ok {
+			manifest.Files[index].Segments = append(manifest.Files[index].Segments, raw.Segments...)
+			return
+		}
+		fileBySubject[raw.Subject] = len(manifest.Files)
 	}
-	fileBySubject[raw.Subject] = len(manifest.Files)
 	manifest.Files = append(manifest.Files, File{
 		Groups:   raw.Groups,
 		Segments: raw.Segments,

@@ -297,3 +297,51 @@ func TestProcessFileGroupsUsesManifestOrderAndSortedGroups(t *testing.T) {
 		t.Fatalf("logical newsgroups = %v / %v, want %v", files[0].Groups, files[1].Groups, want)
 	}
 }
+
+func TestSubjectlessArchiveVolumesKeepTheirOwnSegments(t *testing.T) {
+	config.Reset()
+	config.SetConfigPath(t.TempDir())
+	_ = config.Get()
+	server, err := nntpd.New(nntpd.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(server.Close)
+	for id, name := range map[string]string{"meta": "sample.nfo", "a": "sample.part01.rar", "b": "sample.part02.rar"} {
+		server.AddArticle("<"+id+"@nntpd>", nntpd.Encode(make([]byte, 1024), name, 1, 1024, 0))
+	}
+	host, port := server.Addr()
+	client, err := nntp.NewClient(&config.Config{Usenet: config.Usenet{Providers: []config.UsenetProvider{{Host: host, Port: port, MaxConnections: 2}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	const source = `<nzb>
+ <file><segments><segment bytes="1100" number="1">meta@nntpd</segment></segments></file>
+ <file subject=""><segments><segment bytes="1100" number="1">a@nntpd</segment></segments></file>
+ <file subject=" "><segments><segment bytes="1100" number="1">b@nntpd</segment></segments></file>
+ <file subject="&quot;other.nfo&quot; [1/1] yEnc (1/1)"><segments><segment bytes="1100" number="1">other@nntpd</segment></segments></file>
+ </nzb>`
+	_, groups, err := NewParser(client, 2, zerolog.Nop()).Parse(t.Context(), "archive.nzb", []byte(source))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(groups) != 1 {
+		t.Fatalf("got %d groups", len(groups))
+	}
+	for _, g := range groups {
+		if g.Type != storage.NZBFileTypeRar || len(g.Files) != 2 {
+			t.Fatalf("group %s has %d files", g.Type, len(g.Files))
+		}
+		seen := map[string]bool{}
+		for _, f := range g.Files {
+			if len(f.Segments) != 1 {
+				t.Fatal("merged unrelated segments")
+			}
+			seen[f.Segments[0].MessageID] = true
+		}
+		if !seen["a@nntpd"] || !seen["b@nntpd"] {
+			t.Fatal("missing archive volume")
+		}
+	}
+}
