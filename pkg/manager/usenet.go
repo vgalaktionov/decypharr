@@ -169,10 +169,23 @@ func (m *Manager) processNZB(ctx context.Context, entry *storage.Entry, metadata
 	return nil
 }
 
+var errProcessingTimeout = errors.New("usenet processing budget expired")
+
+func processingContextError(ctx context.Context, timeout time.Duration, err error) error {
+	switch {
+	case context.Cause(ctx) == errProcessingTimeout:
+		return fmt.Errorf("usenet processing timed out after %s: %w", timeout, err)
+	case errors.Is(err, context.Canceled):
+		return fmt.Errorf("usenet processing canceled: %w", err)
+	default:
+		return fmt.Errorf("usenet processing deadline exceeded: %w", err)
+	}
+}
+
 // processNewNzb processes a new NZB entry after it has been added to the usenet client
 func (m *Manager) processNewNzb(parentCtx context.Context, entry *storage.Entry, metadata *storage.NZB, groups map[string]*parser.FileGroup) error {
 	// Create context with timeout for processing
-	ctx, cancel := context.WithTimeout(parentCtx, m.usenetTimeout)
+	ctx, cancel := context.WithTimeoutCause(parentCtx, m.usenetTimeout, errProcessingTimeout)
 	defer cancel()
 
 	// Derive the content identifier from the parsed groups. Process is
@@ -186,7 +199,7 @@ func (m *Manager) processNewNzb(parentCtx context.Context, entry *storage.Entry,
 	updatedNZB, err := m.usenet.Process(ctx, metadata, groups)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-			return fmt.Errorf("usenet processing timed out after %s: %w", m.usenetTimeout, err)
+			return processingContextError(ctx, m.usenetTimeout, err)
 		}
 		if errors.Is(err, customerror.UsenetSegmentMissingError) {
 			m.hearsay.ReportNZB(hearsaySubject, false)
