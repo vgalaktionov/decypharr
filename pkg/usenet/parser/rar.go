@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"path"
@@ -15,6 +16,13 @@ import (
 	"github.com/sirrobot01/decypharr/pkg/storage"
 	"github.com/sirrobot01/decypharr/pkg/usenet/types"
 	"github.com/sourcegraph/conc/iter"
+)
+
+var (
+	ErrRAREncrypted  = errors.New("RAR archive has encrypted headers; password required or incorrect")
+	ErrRARCompressed = errors.New("RAR archive contains no stored (uncompressed) files; cannot stream")
+	ErrRARLayout     = errors.New("validate RAR volume layout")
+	ErrRARParse      = errors.New("failed to parse RAR archive")
 )
 
 // RAR format constants
@@ -170,18 +178,18 @@ func (p *RARParser) Process(ctx context.Context, group *FileGroup, password stri
 		return nil, fmt.Errorf("index RAR source segments: %w", err)
 	}
 	if err := segmentIndex.validateVolumes(volumeInfos); err != nil {
-		return nil, fmt.Errorf("validate RAR volume layout: %w", err)
+		return nil, fmt.Errorf("%w: %w", ErrRARLayout, err)
 	}
 
 	// Parse RAR archive to get file entries with volume parts
 	archiveInfo, err := p.parseArchive(ctx, volumes, password)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse RAR archive: %w", err)
+		return nil, fmt.Errorf("%w: %w", ErrRARParse, err)
 	}
 
 	// Check if archive has encrypted headers and we couldn't parse it
 	if archiveInfo.IsHeaderEncrypted && len(archiveInfo.Files) == 0 {
-		return nil, fmt.Errorf("RAR archive has encrypted headers; password required or incorrect")
+		return nil, ErrRAREncrypted
 	}
 
 	// Build volume offset map
@@ -251,7 +259,7 @@ func (p *RARParser) Process(ctx context.Context, group *FileGroup, password stri
 
 	if len(files) == 0 {
 		if hasNoneStored {
-			return nil, fmt.Errorf("RAR archive contains no stored (uncompressed) files; cannot stream")
+			return nil, ErrRARCompressed
 		}
 		return nil, fmt.Errorf("no valid files found in RAR archive")
 	}

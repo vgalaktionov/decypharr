@@ -25,6 +25,12 @@ import (
 var ErrMoreRarDataNeeded = fmt.Errorf("rar: need more data")
 
 var (
+	ErrNoContent       = errors.New("no valid file groups found in NZB")
+	ErrPreviewEmpty    = errors.New("no preview file")
+	ErrPreviewMultiple = errors.New("multiple preview files")
+)
+
+var (
 	// defaultMaxSnippetSize is used for content-type detection via magic bytes.
 	// TS sync-byte check at offset 188 is the deepest we go, so 512 bytes is ample.
 	defaultMaxSnippetSize = 512
@@ -186,7 +192,7 @@ func (p *NZBParser) Parse(ctx context.Context, filename string, content []byte) 
 	fileGroups := p.groupFiles(ctx, raw.Files)
 
 	if len(fileGroups) == 0 {
-		return nil, nil, fmt.Errorf("no valid file groups found in NZB")
+		return nil, nil, ErrNoContent
 	}
 
 	err = p.probeContentAvailability(ctx, fileGroups, p.source.Stat)
@@ -1209,8 +1215,14 @@ func (p *NZBParser) detectFileTypeAndExtensionFromContent(data []byte) (storage.
 // single file to the NZB title, which would make an identity check circular.
 func (p *NZBParser) PreviewFile(ctx context.Context, groups map[string]*FileGroup) (storage.NZBFile, error) {
 	files, err := p.processFileGroups(ctx, groups, "")
-	if err != nil || len(files) != 1 {
-		return storage.NZBFile{}, fmt.Errorf("expected a single preview file")
+	if err != nil {
+		return storage.NZBFile{}, err
+	}
+	if len(files) == 0 {
+		return storage.NZBFile{}, ErrPreviewEmpty
+	}
+	if len(files) > 1 {
+		return storage.NZBFile{}, ErrPreviewMultiple
 	}
 	return files[0], nil
 }

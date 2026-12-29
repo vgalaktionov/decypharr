@@ -1,6 +1,8 @@
 package webdav
 
 import (
+	"context"
+	"errors"
 	"net/http/httptest"
 	"testing"
 	"time"
@@ -29,5 +31,21 @@ func TestPreviewIsolation(t *testing.T) {
 	h.preview.expires = time.Now().Add(-time.Minute)
 	if v, _ := h.preview.lookup("random"); v != nil {
 		t.Fatal("expired session")
+	}
+}
+
+func TestPreviewFailureDoesNotReflectUpstreamErrors(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	for _, tc := range []struct {
+		code   int
+		reason string
+	}{{503, "unknown"}, {504, "timeout"}} {
+		rec := httptest.NewRecorder()
+		previewFailure(rec, ctx, errors.New("private upstream text"))
+		if rec.Code != tc.code || rec.Header().Get("X-Decypharr-Preview-Reason") != tc.reason || rec.Body.Len() != 0 {
+			t.Fatal("unexpected preview error response")
+		}
+		cancel()
 	}
 }

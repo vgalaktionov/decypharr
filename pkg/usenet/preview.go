@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 
 	"github.com/rs/zerolog"
+	"github.com/sirrobot01/decypharr/internal/customerror"
 	"github.com/sirrobot01/decypharr/internal/nntp"
 	"github.com/sirrobot01/decypharr/pkg/storage"
 	"github.com/sirrobot01/decypharr/pkg/usenet/manifest"
@@ -28,10 +29,27 @@ type Preview struct {
 func (p *Preview) Name() string { return p.file.Name }
 func (p *Preview) Size() int64  { return p.file.Size }
 
-func differentPost(content []byte, original *storage.NZBFile) bool {
+// Keep parser and NNTP errors (which can include filenames and message IDs)
+// inside the process. Only this package can create a wire reason.
+type previewReason string
+
+func (r previewReason) Error() string { return string(r) }
+
+func PreviewReason(err error) string {
+	var code previewReason
+	if errors.As(err, &code) {
+		return string(code)
+	}
+	return "unknown"
+}
+
+func checkPost(content []byte, original *storage.NZBFile) error {
 	raw, err := manifest.Decode(bytes.NewReader(content))
-	if err != nil || len(raw.Files) == 0 || len(raw.Files) > 1024 {
-		return false
+	if err != nil || len(raw.Files) == 0 {
+		return previewReason("invalid_manifest")
+	}
+	if len(raw.Files) > 1024 {
+		return previewReason("manifest_limit")
 	}
 	seen := map[string]bool{}
 	if original != nil {
@@ -43,14 +61,90 @@ func differentPost(content []byte, original *storage.NZBFile) bool {
 	for _, f := range raw.Files {
 		for _, s := range f.Segments {
 			count++
-			id := nntp.FormatMessageID(s.MessageID)
-			if count > 100000 || len(id) < 3 || len(id) > 512 || strings.ContainsAny(id, "\r\n\x00 \t") || seen[id] {
-				return false
+			if count > 100000 {
+				return previewReason("manifest_limit")
 			}
-			seen[id] = true
+			id := nntp.FormatMessageID(s.MessageID)
+			if len(id) < 3 || len(id) > 512 || strings.ContainsAny(id, "\r\n\x00 \t") {
+				return previewReason("invalid_article_id")
+			}
+			if source, found := seen[id]; found {
+				if source {
+					return previewReason("original_overlap")
+				}
+				return previewReason("duplicate_article")
+			}
+			seen[id] = false
 		}
 	}
-	return count > 0
+	if count == 0 {
+		return previewReason("empty_manifest")
+	}
+	return nil
+}
+
+func previewCause(stage previewReason, err error) previewReason {
+	var n *nntp.Error
+	switch {
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		return "timeout"
+	case errors.Is(err, parser.ErrNoContent):
+		return "no_groups"
+	case errors.Is(err, parser.ErrPreviewEmpty):
+		return "no_file"
+	case errors.Is(err, parser.ErrPreviewMultiple):
+		return "multiple_files"
+	case errors.Is(err, parser.ErrRAREncrypted):
+		return "encrypted"
+	case errors.Is(err, parser.ErrRARCompressed):
+		return "rar_compressed"
+	case errors.Is(err, customerror.UsenetCorruptContentError):
+		return "head_signature"
+	case errors.Is(err, customerror.UsenetSegmentMissingError) && stage == "head":
+		return "head_missing"
+	}
+	if errors.Is(err, parser.ErrRARParse) {
+		stage = "rar"
+	}
+	if errors.As(err, &n) {
+		switch n.Type {
+		case nntp.ErrorTypeArticleNotFound:
+			if n.Code == 430 {
+				return stage + "_430"
+			}
+			return stage + "_missing"
+		case nntp.ErrorTypeYencDecode:
+			return stage + "_yenc"
+		case nntp.ErrorTypeTimeout:
+			return "timeout"
+		case nntp.ErrorTypeAuthentication, nntp.ErrorTypePermissionDenied:
+			return "provider_auth"
+		default:
+			return "provider_error"
+		}
+	}
+	if errors.Is(err, parser.ErrRARLayout) {
+		return "rar_layout"
+	}
+	return stage + "_failed"
+}
+
+func previewLayout(f *storage.NZBFile) error {
+	switch {
+	case f.IsEncrypted || len(f.EncryptionKey) > 0 || len(f.EncryptionIV) > 0:
+		return previewReason("encrypted")
+	case f.Size <= 100000000:
+		return previewReason("too_small")
+	case path.Base(f.Name) != f.Name || strings.ContainsAny(f.Name, "\\\r\n\x00"):
+		return previewReason("unsafe_name")
+	case strings.ToLower(path.Ext(f.Name)) != ".mkv" && strings.ToLower(path.Ext(f.Name)) != ".mp4":
+		return previewReason("unsupported_extension")
+	case f.FileType != storage.NZBFileTypeMedia && (f.FileType != storage.NZBFileTypeRar || !f.IsStored):
+		return previewReason("unsupported_archive")
+	case newsPlan(f, 0).Token == "":
+		return previewReason("invalid_extents")
+	}
+	return nil
 }
 
 // PreviewNZB deliberately bypasses ParseWithID, Process and AddNewNZB.
@@ -59,34 +153,48 @@ func (u *Usenet) PreviewNZB(ctx context.Context, content []byte, originalID, ori
 	var original *storage.NZBFile
 	if originalID != "" {
 		f, err := u.getFile(originalID, originalName)
-		if err != nil || f.NzbID != originalID || f.IsDeleted || len(f.Segments) == 0 {
-			return nil, errPreview
+		if err != nil || f == nil || f.NzbID != originalID || f.IsDeleted || len(f.Segments) == 0 {
+			return nil, previewReason("original_unavailable")
 		}
 		original = f
 	}
-	if !differentPost(content, original) {
-		return nil, errPreview
+	if err := checkPost(content, original); err != nil {
+		return nil, err
 	}
 	a := parser.NewParser(u.nntp, 1, zerolog.Nop())
 	nzb, groups, err := a.Parse(ctx, "preview.nzb", content)
-	if err != nil || nzb.Password != "" {
-		return nil, errPreview
+	if err != nil {
+		return nil, previewCause("parse", err)
+	}
+	if nzb.Password != "" {
+		return nil, previewReason("password")
 	}
 	value, err := a.PreviewFile(ctx, groups)
+	if err != nil {
+		return nil, previewCause("map", err)
+	}
 	file := &value
-	if err != nil || file.Size <= 100000000 || path.Base(file.Name) != file.Name || strings.ContainsAny(file.Name, "\\\r\n\x00") || (strings.ToLower(path.Ext(file.Name)) != ".mkv" && strings.ToLower(path.Ext(file.Name)) != ".mp4") || newsPlan(file, 0).Token == "" {
-		return nil, errPreview
+	if err = previewLayout(file); err != nil {
+		return nil, err
 	}
 	if err = u.VerifyFileHead(ctx, file); err != nil {
-		return nil, errPreview
+		return nil, previewCause("head", err)
 	}
 	// Probe a slice crossing a stored archive boundary, if present.
 	if file.FileType == storage.NZBFileTypeRar {
 		for _, s := range file.Segments[1:] {
 			if s.SegmentDataStart > 0 {
 				off := min(file.Size-diagnosticRange, max(int64(0), s.StartOffset-diagnosticRange/2))
-				if u.CheckNews(ctx, newsPlan(file, off)) != "readable" {
-					return nil, errPreview
+				result := u.CheckNews(ctx, newsPlan(file, off))
+				switch {
+				case strings.HasPrefix(result, "430:"):
+					return nil, previewReason("boundary_430")
+				case result == "mismatch":
+					return nil, previewReason("boundary_mismatch")
+				case result == "ambiguous":
+					return nil, previewReason("boundary_ambiguous")
+				case result != "readable":
+					return nil, previewReason("boundary_failed")
 				}
 				break
 			}

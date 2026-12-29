@@ -31,6 +31,22 @@ func (s *previewSlot) lookup(key string) (*usenet.Preview, time.Time) {
 	return s.value, s.expires
 }
 
+func previewFailure(w http.ResponseWriter, ctx context.Context, err error) {
+	reason := usenet.PreviewReason(err)
+	if ctx.Err() != nil {
+		reason = "timeout"
+	}
+	status := http.StatusUnprocessableEntity
+	switch reason {
+	case "timeout":
+		status = http.StatusGatewayTimeout
+	case "original_unavailable", "provider_auth", "provider_error", "boundary_failed", "unknown":
+		status = http.StatusServiceUnavailable
+	}
+	w.Header().Set("X-Decypharr-Preview-Reason", reason)
+	w.WriteHeader(status)
+}
+
 func (h *Handler) preparePreview(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
@@ -42,6 +58,7 @@ func (h *Handler) preparePreview(w http.ResponseWriter, r *http.Request) {
 		Folder, Name, Placement string
 		Offset, Size            int64
 		Content                 []byte
+		CheckOnly               bool
 	}
 	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 12<<20)).Decode(&input) != nil || len(input.Content) == 0 || len(input.Content) > 8<<20 || input.Placement == "" {
 		w.WriteHeader(400)
@@ -81,8 +98,17 @@ func (h *Handler) preparePreview(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
 	defer cancel()
 	p, err := u.PreviewNZB(ctx, input.Content, original, input.Name)
-	if err != nil || ctx.Err() != nil || !matches() {
-		w.WriteHeader(422)
+	if err != nil || ctx.Err() != nil {
+		previewFailure(w, ctx, err)
+		return
+	}
+	if !matches() {
+		w.WriteHeader(http.StatusConflict)
+		return
+	}
+	// A diagnostic replay must never issue a stream key or evict an active preview.
+	if input.CheckOnly {
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	key := make([]byte, 32)
