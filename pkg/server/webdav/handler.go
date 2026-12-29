@@ -26,6 +26,7 @@ const (
 )
 
 type Handler struct {
+	preview previewSlot
 	logger  *logger.RateLimitedLogger
 	manager *manager.Manager
 }
@@ -62,6 +63,8 @@ func (h *Handler) Routes() chi.Router {
 	// decided live per-request from config, so toggling UseAuth/EnableWebdavAuth
 	// takes effect without rebuilding the router (no restart).
 	r.Use(h.authMiddleware)
+	r.Post("/.health/v1/news/preview", h.preparePreview)
+	r.Get("/.health/v1/news/preview", h.servePreview)
 
 	r.HandleFunc("/", h.handleRoot)
 	r.HandleFunc("/{group}", h.handleGroup)

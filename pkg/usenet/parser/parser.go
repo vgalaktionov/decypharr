@@ -1204,3 +1204,13 @@ func (p *NZBParser) detectFileTypeAndExtensionFromContent(data []byte) (storage.
 
 	return storage.NZBFileTypeUnknown, ""
 }
+
+// PreviewFile retains the post's own filename. Normal Process renames a
+// single file to the NZB title, which would make an identity check circular.
+func (p *NZBParser) PreviewFile(ctx context.Context, groups map[string]*FileGroup) (storage.NZBFile, error) {
+	files, err := p.processFileGroups(ctx, groups, "")
+	if err != nil || len(files) != 1 {
+		return storage.NZBFile{}, fmt.Errorf("expected a single preview file")
+	}
+	return files[0], nil
+}
