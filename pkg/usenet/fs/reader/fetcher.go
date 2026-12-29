@@ -179,7 +179,15 @@ func (sf *SegmentFetcher) fetchDirect(ctx context.Context, segIdx int, workload 
 		case StateOnDisk:
 			return nil
 		case StateFailed:
-			return sf.cache.GetError(segIdx)
+			err := sf.cache.GetError(segIdx)
+			// A busy reader can outlive the cross-reader 430 backoff.
+			if seg := sf.cache.GetSegment(segIdx); seg != nil && seg.MessageID != "" && nntp.IsArticleNotFoundError(err) {
+				if _, blocked := missingArticles.get(seg.MessageID, time.Now()); !blocked {
+					sf.cache.ResetFailed(segIdx)
+					continue
+				}
+			}
+			return err
 		}
 		break
 	}

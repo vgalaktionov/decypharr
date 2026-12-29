@@ -36,9 +36,14 @@ func (m *missingStore) add(messageID string, err error, now time.Time) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// Cache hits also pass through MarkFailed. Replaying a cached error
+	// must never move the original retry deadline forward.
+	if e, ok := m.entries[messageID]; ok && now.Before(e.expires) {
+		return
+	}
 	if len(m.entries) >= missingArticleMax {
 		for id, e := range m.entries {
-			if now.After(e.expires) {
+			if !now.Before(e.expires) {
 				delete(m.entries, id)
 			}
 		}
@@ -56,7 +61,7 @@ func (m *missingStore) get(messageID string, now time.Time) (error, bool) {
 	if !ok {
 		return nil, false
 	}
-	if now.After(e.expires) {
+	if !now.Before(e.expires) {
 		delete(m.entries, messageID)
 		return nil, false
 	}

@@ -257,7 +257,6 @@ type Usenet struct {
 	maxConnections           int         // Provider-wide streaming scheduler width
 	processingMaxConnections int         // Connections allocated per file for parsing and NZB downloads
 	prefetchSize             int64       // Streaming prefetch size in bytes
-	failedFiles              *xsync.Map[string, error]
 	cleanupStop              chan struct{}
 	cleanupWg                sync.WaitGroup
 	closeOnce                sync.Once
@@ -372,7 +371,6 @@ func New() (*Usenet, error) {
 		processingMaxConnections: processingMaxConns,
 		prefetchSize:             prefetchSize,
 		fs:                       xsync.NewMap[string, *fsEntry](),
-		failedFiles:              xsync.NewMap[string, error](),
 		cleanupStop:              make(chan struct{}),
 	}
 
@@ -827,14 +825,6 @@ func (u *Usenet) preStreamChecks(file *storage.NZBFile) error {
 		return fmt.Errorf("file has no Segments: %s", file.Name)
 	}
 
-	// Check if file was marked as failed previously
-	if cause, ok := u.failedFiles.Load(fsKey(file.NzbID, file.Name)); ok {
-		if nntp.IsArticleNotFoundError(cause) || customerror.IsArticleNotFoundError(cause) {
-			return customerror.NewArticleNotFoundError(cause)
-		}
-		return customerror.NewSilentError(cause).Permanent()
-	}
-
 	return nil
 }
 
@@ -843,13 +833,12 @@ func (u *Usenet) preStreamChecks(file *storage.NZBFile) error {
 // refcount for its lifetime (blocking idle teardown) and releases it on
 // Close.
 type FileHandle struct {
-	u          *Usenet
-	entryKey   string
-	failureKey string
-	entry      *fsEntry
-	cursor     reader.ReadCursor
-	size       int64
-	closed     atomic.Bool
+	u        *Usenet
+	entryKey string
+	entry    *fsEntry
+	cursor   reader.ReadCursor
+	size     int64
+	closed   atomic.Bool
 }
 
 // OpenFile opens a pull-based handle for one file of an NZB. The returned
@@ -870,12 +859,11 @@ func (u *Usenet) OpenFileWithRetention(ctx context.Context, nzoID, filename stri
 		return nil, fmt.Errorf("failed to get reader: %w", err)
 	}
 	return &FileHandle{
-		u:          u,
-		entryKey:   key,
-		failureKey: fsKey(nzoID, filename),
-		entry:      entry,
-		cursor:     readerAt.OpenCursor(),
-		size:       size,
+		u:        u,
+		entryKey: key,
+		entry:    entry,
+		cursor:   readerAt.OpenCursor(),
+		size:     size,
 	}, nil
 }
 
@@ -883,7 +871,7 @@ func (u *Usenet) OpenFileWithRetention(ctx context.Context, nzoID, filename stri
 func (h *FileHandle) Size() int64 { return h.size }
 
 // ReadAtContext reads at off through the handle's cursor. Article-not-found
-// is surfaced as a permanent error and remembered, matching Stream.
+// stays typed for the caller. Only the missing message ID gets a backoff.
 func (h *FileHandle) ReadAtContext(ctx context.Context, p []byte, off int64) (int, error) {
 	if h.closed.Load() {
 		return 0, io.ErrClosedPipe
@@ -894,7 +882,6 @@ func (h *FileHandle) ReadAtContext(ctx context.Context, p []byte, off int64) (in
 		return n, ctx.Err()
 	}
 	if err != nil && nntp.IsArticleNotFoundError(err) {
-		h.u.failedFiles.Store(h.failureKey, err)
 		return n, customerror.NewArticleNotFoundError(err)
 	}
 	return n, err
@@ -1003,10 +990,8 @@ func (u *Usenet) Stream(ctx context.Context, nzoID, filename string, start, end 
 		return ctx.Err()
 	}
 
-	// Mark file as failed if article not found (permanent error)
+	// A missing article does not invalidate other ranges of this file.
 	if err != nil && nntp.IsArticleNotFoundError(err) {
-		u.failedFiles.Store(fsKey(nzoID, filename), err)
-		// Wrap error to mark as permanent
 		return customerror.NewArticleNotFoundError(err)
 	}
 

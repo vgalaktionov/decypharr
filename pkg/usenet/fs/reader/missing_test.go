@@ -39,3 +39,29 @@ func TestKnownMissingSegmentFailsWithoutNetwork(t *testing.T) {
 		t.Fatalf("state = %v, want failed", sf.cache.GetState(1))
 	}
 }
+
+func TestRepeatedMissingReadRecoversAtOriginalDeadline(t *testing.T) {
+	_, cache, sf, _ := newPipelineTestFetcher(t, 3, func(int) bool { return true })
+	id := cache.GetSegment(1).MessageID
+	missingArticles.mu.Lock()
+	missingArticles.entries[id] = missingEntry{err: &nntp.Error{Type: nntp.ErrorTypeArticleNotFound}, expires: time.Now().Add(time.Minute)}
+	deadline := missingArticles.entries[id].expires
+	missingArticles.mu.Unlock()
+	t.Cleanup(func() { missingArticles.mu.Lock(); delete(missingArticles.entries, id); missingArticles.mu.Unlock() })
+	fetch := func(i int) error { return sf.Fetch(t.Context(), i) }
+	if err := fetch(1); !nntp.IsArticleNotFoundError(err) {
+		t.Fatalf("expected backoff, got %v", err)
+	}
+	if err := fetch(2); err != nil {
+		t.Fatalf("unrelated range blocked: %v", err)
+	}
+	if _, ok := missingArticles.get(id, deadline); ok {
+		t.Fatal("cached read extended backoff")
+	}
+	if err := fetch(1); err != nil {
+		t.Fatalf("retry after expiry: %v", err)
+	}
+	if cache.GetState(1) != StateOnDisk {
+		t.Fatal("retry did not fetch segment")
+	}
+}
