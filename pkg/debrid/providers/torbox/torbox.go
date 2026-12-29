@@ -498,6 +498,13 @@ func (tb *Torbox) DeleteTorrent(torrentId string) error {
 	if err != nil {
 		return fmt.Errorf("invalid TorBox torrent id %q: %w", torrentId, err)
 	}
+	// A duplicate submission can return an existing account ID even with
+	// add_only_if_cached. On shared accounts a local queue entry does not
+	// establish ownership, including on the failed CheckStatus path.
+	if os.Getenv("TORBOX_PRESERVE_ACCOUNT_TORRENTS") == "true" {
+		tb.logger.Info().Str("id", torrentId).Msg("Preserving shared TorBox torrent")
+		return nil
+	}
 	payload := struct {
 		TorrentID int    `json:"torrent_id"`
 		Operation string `json:"operation"`

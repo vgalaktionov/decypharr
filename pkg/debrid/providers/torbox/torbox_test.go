@@ -161,7 +161,23 @@ func TestGetTorrentAcceptsObjectAndArrayResponses(t *testing.T) {
 	}
 }
 
+func TestSharedAccountKeepsTorBoxTorrent(t *testing.T) {
+	t.Setenv("TORBOX_PRESERVE_ACCOUNT_TORRENTS", "true")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected provider request: %s %s", r.Method, r.URL.Path)
+	}))
+	defer server.Close()
+	client := testTorbox(server.URL)
+	if err := client.DeleteTorrent("42"); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.DeleteTorrent("invalid"); err == nil {
+		t.Fatal("expected invalid ID to fail")
+	}
+}
+
 func TestDeleteTorrentUsesControlEndpoint(t *testing.T) {
+	t.Setenv("TORBOX_PRESERVE_ACCOUNT_TORRENTS", "")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			t.Errorf("method = %s, want POST", r.Method)
