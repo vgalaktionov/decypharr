@@ -8,11 +8,20 @@ import (
 )
 
 func TestNewsGuard(t *testing.T) {
-	e := &storage.Entry{InfoHash: "entry", Category: "sonarr", Protocol: config.ProtocolNZB, ActiveProvider: "usenet", Files: map[string]*storage.File{"file": {Size: 100}}}
+	e := &storage.Entry{InfoHash: "entry", Category: "sonarr", Protocol: config.ProtocolNZB, ActiveProvider: "usenet", Files: map[string]*storage.File{"file": {Name: "file", Size: 100}}}
 	e.AddUsenetProvider(&storage.NZB{ID: "entry", Files: []storage.NZBFile{{Name: "file"}}})
 	if !publicNews(e, "entry", "file", 100) || publicNews(e, "other", "file", 100) || publicNews(e, "entry", "file", 99) {
 		t.Fatal("identity")
 	}
+	e.Providers["usenet"].Files = nil
+	if !publicNews(e, "entry", "file", 100) {
+		t.Fatal("pre-parse provider")
+	}
+	e.Providers["usenet"].ID = "different"
+	if publicNews(e, "entry", "file", 100) {
+		t.Fatal("remapped entry")
+	}
+	e.Providers["usenet"].ID = "entry"
 	for _, category := range []string{"", "whisparr", "unexpected"} {
 		e.Category = category
 		if publicNews(e, "entry", "file", 100) {

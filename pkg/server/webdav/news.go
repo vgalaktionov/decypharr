@@ -21,7 +21,13 @@ func publicNews(e *storage.Entry, id, name string, size int64) bool {
 		return false
 	}
 	f, p := e.Files[name], e.GetActiveProvider()
-	return f != nil && f.Size == size && !f.Deleted && f.ByteRange == nil && p != nil && p.RemovedAt == nil && p.ID == id && p.Files[name] != nil && p.Files[name].Id == name
+	// AddUsenetProvider runs before Process discovers logical files. Its
+	// optional per-file table can be empty, unlike the final entry.Files.
+	if f == nil || f.Name != name || f.Deleted || f.Size != size || f.ByteRange != nil ||
+		(f.InfoHash != "" && f.InfoHash != id) || p == nil || p.RemovedAt != nil || p.ID != id {
+		return false
+	}
+	return p.Files[name] == nil || p.Files[name].Id == name
 }
 
 // Authenticated HEAD only. Planning is local. A separate request pinned to
@@ -46,7 +52,7 @@ func (h *Handler) newsHead(info *manager.FileInfo, w http.ResponseWriter, r *htt
 			return usenet.NewsPlan{}
 		}
 		w.Header().Set("X-Decypharr-Placement", "usenet")
-		return u.NewsPlan(e.InfoHash, info.Name(), info.Size(), off)
+		return u.NewsPlan(e.InfoHash, e.Category, info.Name(), info.Size(), off)
 	}
 	p := plan()
 	if p.Token == "" {

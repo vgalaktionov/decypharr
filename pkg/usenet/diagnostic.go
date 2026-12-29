@@ -55,7 +55,20 @@ func newsPlan(f *storage.NZBFile, offset int64) NewsPlan {
 	return p
 }
 
-func (u *Usenet) NewsPlan(id, name string, size, offset int64) NewsPlan {
+func (u *Usenet) NewsPlan(id, category, name string, size, offset int64) NewsPlan {
+	header, err := u.nzbStorage.GetNZBHeader(id)
+	if err != nil || header == nil || header.ID != id || header.Category != category || (category != "sonarr" && category != "radarr") {
+		return NewsPlan{}
+	}
+	matches := 0
+	for _, candidate := range header.Files {
+		if candidate.Name == name && !candidate.IsDeleted {
+			matches++
+		}
+	}
+	if matches != 1 {
+		return NewsPlan{}
+	}
 	f, err := u.getFile(id, name)
 	if err != nil || f.NzbID != id || f.Name != name || f.Size != size {
 		return NewsPlan{}
