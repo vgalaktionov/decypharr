@@ -68,6 +68,9 @@ func placementIDs(e *storage.Entry, name string, size int64) string {
 }
 
 func (h *Handler) handleHead(entry *manager.FileInfo, w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("X-Decypharr-News") != "" {
+		h.newsHead(entry, w, r)
+	}
 	if r.Header.Get("X-Decypharr-Placement") == "torbox" && !entry.IsDir() && entry.IsRemote() {
 		w.Header().Set("Cache-Control", "no-store")
 		if e, err := h.manager.GetEntryByName(entry.Parent(), entry.Name()); err == nil {
