@@ -34,6 +34,7 @@ type ManagedFile struct {
 // The catalog is not scoped to an Arr; the library symlink decides which Arr
 // owns a managed file.
 type ManagedCatalog interface {
+	ActiveFile(folder, name string) (entryID, fileID string)
 	ListManagedFiles(ctx context.Context, entryID string) ([]ManagedFile, error)
 }
 
@@ -436,7 +437,7 @@ func (i *Indexer) reconcile(ctx context.Context, instance arr.Arr, request index
 	}
 
 	generation := uint64(time.Now().UnixMilli()) + i.generationSequence.Add(1)
-	matches, stats := matchLibraryFiles(library, managed, i.managedRoot)
+	matches, stats := matchLibraryFiles(i.catalog.ActiveFile, library, managed, i.managedRoot)
 	bindings := bindingsFromMatches(instance, generation, matches)
 	// A managed file bound to another Arr (a renamed instance, or two
 	// instances on one server) is skipped instead of failing the generation.

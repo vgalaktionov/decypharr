@@ -24,7 +24,7 @@ func TestMatchLibraryFilesBySymlinkTarget(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	matches, _ := matchLibraryFiles(
+	matches, _ := matchLibraryFiles(nil,
 		[]arr.LibraryFile{{ArrFileID: 42, Path: libraryPath}},
 		[]ManagedFile{{EntryID: "entry", EntryFolder: "Movie.Release", FileID: "file", FileName: "movie.mkv"}},
 		filepath.Join(dir, "managed"),
@@ -48,7 +48,7 @@ func TestMatchLibraryFilesResolvesRelativeSymlink(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	matches, _ := matchLibraryFiles(
+	matches, _ := matchLibraryFiles(nil,
 		[]arr.LibraryFile{{ArrFileID: 42, Path: libraryPath}},
 		[]ManagedFile{{EntryID: "entry", EntryFolder: "Movie.Release", FileID: "file", FileName: "movie.mkv"}},
 		filepath.Join(dir, "managed"),
@@ -65,7 +65,7 @@ func TestMatchLibraryFilesSkipsNonSymlink(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	matches, stats := matchLibraryFiles(
+	matches, stats := matchLibraryFiles(nil,
 		[]arr.LibraryFile{{ArrFileID: 42, Path: libraryPath}},
 		[]ManagedFile{{EntryID: "entry", EntryFolder: filepath.Base(dir), FileID: "file", FileName: "Movie.mkv"}},
 		dir,
@@ -89,7 +89,7 @@ func TestMatchLibraryFilesRequiresFolderAndFilename(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	matches, stats := matchLibraryFiles(
+	matches, stats := matchLibraryFiles(nil,
 		[]arr.LibraryFile{{ArrFileID: 42, Path: libraryPath}},
 		[]ManagedFile{{EntryID: "entry", EntryFolder: "Other.Release", FileID: "file", FileName: "movie.mkv"}},
 		filepath.Join(dir, "managed"),
@@ -113,7 +113,7 @@ func TestMatchLibraryFilesRejectsAmbiguousManagedFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	matches, stats := matchLibraryFiles(
+	matches, stats := matchLibraryFiles(nil,
 		[]arr.LibraryFile{{ArrFileID: 42, Path: libraryPath}},
 		[]ManagedFile{
 			{EntryID: "entry-1", EntryFolder: "Movie.Release", FileID: "file-1", FileName: "movie.mkv"},
@@ -146,7 +146,7 @@ func TestMatchLibraryFilesRejectsDuplicateArrTargets(t *testing.T) {
 		}
 	}
 
-	matches, stats := matchLibraryFiles(
+	matches, stats := matchLibraryFiles(nil,
 		[]arr.LibraryFile{
 			{ArrFileID: 42, Path: libraryPaths[0]},
 			{ArrFileID: 43, Path: libraryPaths[1]},
@@ -223,6 +223,8 @@ func TestReconcileBuildsIndexFromSymlinks(t *testing.T) {
 
 type fixedManagedCatalog []ManagedFile
 
+func (c fixedManagedCatalog) ActiveFile(string, string) (string, string) { return "", "" }
+
 func (c fixedManagedCatalog) ListManagedFiles(context.Context, string) ([]ManagedFile, error) {
 	return c, nil
 }
@@ -259,7 +261,7 @@ func TestMatchLibraryFilesMatchesRenamedFolderBySize(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	matches, stats := matchLibraryFiles(
+	matches, stats := matchLibraryFiles(nil,
 		[]arr.LibraryFile{{ArrFileID: 42, Path: libraryPath, Size: 1024}},
 		[]ManagedFile{{EntryID: "entry", EntryFolder: "Show.S01", FileID: "file", FileName: "episode.mkv", FileSize: 1024}},
 		filepath.Join(dir, "managed"),
@@ -286,7 +288,7 @@ func TestMatchLibraryFilesSizeMatchNeedsUniqueName(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	matches, stats := matchLibraryFiles(
+	matches, stats := matchLibraryFiles(nil,
 		[]arr.LibraryFile{{ArrFileID: 42, Path: libraryPath, Size: 1024}},
 		[]ManagedFile{
 			{EntryID: "entry-1", EntryFolder: "Show.S01", FileID: "file-1", FileName: "episode.mkv", FileSize: 1024},
@@ -313,7 +315,7 @@ func TestMatchLibraryFilesSkipsTargetsOutsideMount(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	matches, stats := matchLibraryFiles(
+	matches, stats := matchLibraryFiles(nil,
 		[]arr.LibraryFile{{ArrFileID: 42, Path: libraryPath, Size: 1024}},
 		[]ManagedFile{{EntryID: "entry", EntryFolder: "Movie.Release", FileID: "file", FileName: "movie.mkv", FileSize: 1024}},
 		filepath.Join(dir, "managed"),
@@ -342,7 +344,7 @@ func TestMatchLibraryFilesFolderMatchWinsOverSizeMatch(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	matches, stats := matchLibraryFiles(
+	matches, stats := matchLibraryFiles(nil,
 		[]arr.LibraryFile{
 			{ArrFileID: 42, Path: exactPath, Size: 1024},
 			{ArrFileID: 43, Path: driftedPath, Size: 1024},
@@ -373,7 +375,7 @@ func TestMatchLibraryFilesMatchesNestedMountTarget(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	matches, stats := matchLibraryFiles(
+	matches, stats := matchLibraryFiles(nil,
 		[]arr.LibraryFile{{ArrFileID: 42, Path: libraryPath}},
 		[]ManagedFile{{EntryID: "entry", EntryFolder: "Show.S01", FileID: "file", FileName: "episode.mkv"}},
 		root,
@@ -402,7 +404,7 @@ func TestMatchLibraryFilesSeparatesUnknownEntryFromUnknownFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, stats := matchLibraryFiles(
+	_, stats := matchLibraryFiles(nil,
 		[]arr.LibraryFile{
 			{ArrFileID: 42, Path: knownEntry},
 			{ArrFileID: 43, Path: goneEntry},
@@ -633,17 +635,51 @@ func TestProviderAliasExactPublicMatch(t *testing.T) {
 		file := ManagedFile{FileSize: tc.size, Category: tc.category, ProviderFolder: tc.provider}
 		index := map[targetFileKey][]ManagedFile{key: {file}}
 		target := base + tc.view + "/pack/file.mkv"
-		if _, ok := providerAlias(tc.library, target, base+"__all__", index); ok != tc.ok {
+		if _, ok := providerAlias(nil, tc.library, target, base+"__all__", index); ok != tc.ok {
 			t.Fatal(tc)
 		}
 		for _, wrong := range []string{"/other" + target, base + tc.view + "/different/file.mkv", base + tc.view + "/pack/subdir/file.mkv"} {
-			if _, ok := providerAlias(tc.library, wrong, base+"__all__", index); ok {
+			if _, ok := providerAlias(nil, tc.library, wrong, base+"__all__", index); ok {
 				t.Fatal("unrelated path accepted")
 			}
 		}
 		index[key] = append(index[key], file)
-		if _, ok := providerAlias(tc.library, target, base+"__all__", index); ok {
+		if _, ok := providerAlias(nil, tc.library, target, base+"__all__", index); ok {
 			t.Fatal("ambiguous alias accepted")
 		}
+	}
+}
+
+func TestProviderAliasCollisionRequiresPlaybackIdentity(t *testing.T) {
+	library := arr.LibraryFile{Path: "/data/media/tv/episode.mkv", Size: 123, SeriesID: 8}
+	old := ManagedFile{EntryID: "old", FileID: "a", Category: "sonarr", FileSize: 123, ProviderFolder: "nzbs"}
+	live := ManagedFile{EntryID: "new", FileID: "b", Category: "tbmigration", FileSize: 123, ProviderFolder: "nzbs"}
+	key := targetFileKey{"pack", "file.mkv"}
+	index := map[targetFileKey][]ManagedFile{key: {old, live}}
+	resolve := func(entry, id string) (ManagedFile, bool) {
+		lookup := func(folder, name string) (string, string) {
+			if folder != key.folder || name != key.name {
+				t.Fatal("wrong playback lookup")
+			}
+			return entry, id
+		}
+		return providerAlias(lookup, library, "/mount/nzbs/pack/file.mkv", "/mount/__all__", index)
+	}
+	if file, ok := resolve("new", "b"); !ok || file.EntryID != "new" {
+		t.Fatal("active migration missing")
+	}
+	for _, pair := range [][2]string{{"old", "b"}, {"new", "a"}, {"", ""}, {"new", ""}} {
+		if _, ok := resolve(pair[0], pair[1]); ok {
+			t.Fatal("ambiguous owner")
+		}
+	}
+	index[key] = append(index[key], live)
+	if _, ok := resolve("new", "b"); ok {
+		t.Fatal("repeated ID")
+	}
+	live.Category = "whisparr"
+	index[key] = []ManagedFile{old, live}
+	if _, ok := resolve("new", "b"); ok {
+		t.Fatal("foreign owner")
 	}
 }

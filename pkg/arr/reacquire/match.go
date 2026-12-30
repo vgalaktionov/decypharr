@@ -3,12 +3,15 @@ package reacquire
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/rs/zerolog"
 	"github.com/sirrobot01/decypharr/pkg/arr"
 )
+
+type activeFileLookup func(folder, name string) (entryID, fileID string)
 
 type libraryMatch struct {
 	library    arr.LibraryFile
@@ -55,7 +58,7 @@ func (s matchStats) matched() int {
 // matchLibraryFiles binds Arr library files to the managed files they point at.
 // managedRoot is the mount directory that holds every entry folder; an empty
 // root means the mount is off, and every readable target is considered.
-func matchLibraryFiles(library []arr.LibraryFile, managed []ManagedFile, managedRoot string) ([]libraryMatch, matchStats) {
+func matchLibraryFiles(active activeFileLookup, library []arr.LibraryFile, managed []ManagedFile, managedRoot string) ([]libraryMatch, matchStats) {
 	stats := matchStats{libraryFiles: len(library), managedFiles: len(managed)}
 	managedRoot = filepath.Clean(managedRoot)
 
@@ -90,7 +93,7 @@ func matchLibraryFiles(library []arr.LibraryFile, managed []ManagedFile, managed
 			continue
 		}
 		if managedRoot != "." && !isUnder(target, managedRoot) {
-			if file, ok := providerAlias(libraryFile, target, managedRoot, byTarget); ok {
+			if file, ok := providerAlias(active, libraryFile, target, managedRoot, byTarget); ok {
 				byFolder = append(byFolder, libraryMatch{library: libraryFile, managed: file, confidence: ConfidenceExactPath})
 				continue
 			}
@@ -137,7 +140,7 @@ func matchLibraryFiles(library []arr.LibraryFile, managed []ManagedFile, managed
 
 // The migration also linked files under the provider views next to
 // __all__. Never apply the filename/size fallback outside the canonical root.
-func providerAlias(library arr.LibraryFile, target, root string, byTarget map[targetFileKey][]ManagedFile) (ManagedFile, bool) {
+func providerAlias(active activeFileLookup, library arr.LibraryFile, target, root string, byTarget map[targetFileKey][]ManagedFile) (ManagedFile, bool) {
 	if filepath.Base(root) != "__all__" || !filepath.IsAbs(root) || library.Size <= 0 {
 		return ManagedFile{}, false
 	}
@@ -148,6 +151,15 @@ func providerAlias(library arr.LibraryFile, target, root string, byTarget map[ta
 		return ManagedFile{}, false
 	}
 	files := byTarget[targetFileKey{folder: parts[1], name: parts[2]}]
+	if len(files) > 1 && active != nil {
+		entryID, fileID := active(parts[1], parts[2])
+		if entryID == "" || fileID == "" {
+			return ManagedFile{}, false
+		}
+		files = slices.DeleteFunc(slices.Clone(files), func(f ManagedFile) bool {
+			return f.EntryID != entryID || f.FileID != fileID
+		})
+	}
 	if len(files) != 1 {
 		return ManagedFile{}, false
 	}

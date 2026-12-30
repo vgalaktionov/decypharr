@@ -8,6 +8,20 @@ import (
 	"github.com/sirrobot01/decypharr/pkg/storage"
 )
 
+// Use the same folder/file lookup as GetEntryByName on the playback path.
+// Never guess between two releases sharing a folder and filename.
+func (c managedArrCatalog) ActiveFile(folder, name string) (string, string) {
+	item, err := c.storage.GetEntryItem(folder)
+	if err != nil || item == nil || item.Name != folder {
+		return "", ""
+	}
+	file, err := item.GetFile(name)
+	if err != nil || file == nil || file.Name != name {
+		return "", ""
+	}
+	return file.InfoHash, file.ID
+}
+
 // managedCatalogBatch bounds how many entries a full catalog scan holds at once.
 const managedCatalogBatch = 256
 
