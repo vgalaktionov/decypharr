@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/sirrobot01/decypharr/internal/config"
+	"github.com/sirrobot01/decypharr/internal/customerror"
 	"github.com/sirrobot01/decypharr/internal/request"
 )
 
@@ -33,7 +34,7 @@ func TestCheckFileHonorsCancellation(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			if cancelBefore {
-				provider.downloadPresentLoaded = true
+				provider.downloadPresentUntil = time.Now().Add(time.Minute)
 				cancel()
 			}
 			done := make(chan error, 1)
@@ -55,5 +56,36 @@ func TestCheckFileHonorsCancellation(t *testing.T) {
 				t.Fatal("check did not stop after cancellation")
 			}
 		})
+	}
+}
+
+func TestCheckFileRefreshesAndDefersUnknown(t *testing.T) {
+	for _, tc := range []struct {
+		body             string
+		healthy, missing bool
+	}{
+		{`{"success":true,"data":[{"id":17,"download_present":true}]}`, true, false},
+		{`{"success":true,"data":[{"id":17,"download_present":false}]}`, false, true},
+		{`{"success":true,"data":[{"id":17}]}`, false, false},
+		{`{"success":true,"data":[]}`, false, false},
+		{`{"success":false}`, false, false},
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("offset") == "0" {
+				io.WriteString(w, tc.body)
+			} else {
+				io.WriteString(w, `{"success":true,"data":[]}`)
+			}
+		}))
+		tb := testTorbox(server.URL)
+		tb.downloadPresentCache = map[string]bool{"17": true, "18": true}
+		err := tb.CheckFile(t.Context(), "hash", "torbox://17/1")
+		server.Close()
+		if (err == nil) != tc.healthy || errors.Is(err, customerror.HosterUnavailableError) != tc.missing {
+			t.Fatalf("%v: %v", tc, err)
+		}
+		if err := tb.CheckFile(t.Context(), "hash", "torbox://18/1"); err == nil || errors.Is(err, customerror.HosterUnavailableError) {
+			t.Fatalf("stale placement: %v", err)
+		}
 	}
 }

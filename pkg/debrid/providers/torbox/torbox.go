@@ -50,9 +50,9 @@ type Torbox struct {
 	logger                zerolog.Logger
 	Profile               *types.Profile
 	config                config.Debrid
-	downloadPresentCache  sync.Map
+	downloadPresentCache  map[string]bool
 	downloadPresentMu     sync.Mutex
-	downloadPresentLoaded bool
+	downloadPresentUntil  time.Time
 	quotaUntil            atomic.Int64
 }
 
@@ -377,27 +377,37 @@ func (tb *Torbox) GetTorrent(torrentId string) (*types.Torrent, error) {
 }
 
 func (tb *Torbox) loadDownloadPresent(ctx context.Context) error {
-	offset := 0
-	total := 0
+	// Only publish complete snapshots. A stale or incomplete account
+	// listing must not turn a transient outage into a repair decision.
+	next := make(map[string]bool)
 	for {
-		var res TorrentsListResponse
-		resp, err := tb.doGetWithClient(ctx, tb.client, "/api/torrents/mylist", map[string]string{"offset": fmt.Sprintf("%d", offset)}, &res)
+		if tb.quotaPaused() {
+			return errDailyQuota
+		}
+		var res APIResponse[[]struct {
+			Id      int   `json:"id"`
+			Present *bool `json:"download_present"`
+		}]
+		resp, err := tb.doGetWithClient(ctx, tb.client, "/api/torrents/mylist", map[string]string{"offset": strconv.Itoa(len(next))}, &res)
 		if err != nil {
 			return err
 		}
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return fmt.Errorf("torbox API error: Status: %d", resp.StatusCode)
+		if resp.StatusCode != http.StatusOK || !res.Success || res.Data == nil {
+			return errors.New("incomplete TorBox account listing")
 		}
-		if res.Data == nil || len(*res.Data) == 0 {
+		if len(*res.Data) == 0 {
 			break
 		}
 		for _, t := range *res.Data {
-			tb.downloadPresentCache.Store(strconv.Itoa(t.Id), t.DownloadPresent)
+			id := strconv.Itoa(t.Id)
+			if _, dup := next[id]; dup || t.Id <= 0 || t.Present == nil {
+				return errors.New("unstable TorBox account listing")
+			}
+			next[id] = *t.Present
 		}
-		total += len(*res.Data)
-		offset += len(*res.Data)
 	}
-	tb.logger.Info().Int("count", total).Msg("loaded download_present cache for repair")
+	tb.downloadPresentCache = next
+	tb.downloadPresentUntil = time.Now().Add(5 * time.Minute)
 	return nil
 }
 
@@ -723,41 +733,28 @@ func (tb *Torbox) RefreshDownloadLinks() error {
 }
 
 func (tb *Torbox) CheckFile(ctx context.Context, infohash, link string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	tb.downloadPresentMu.Lock()
+	defer tb.downloadPresentMu.Unlock()
 	if err := ctx.Err(); err != nil {
-		tb.downloadPresentMu.Unlock()
 		return err
 	}
-	if !tb.downloadPresentLoaded {
+	if !time.Now().Before(tb.downloadPresentUntil) {
 		if err := tb.loadDownloadPresent(ctx); err != nil {
-			tb.downloadPresentMu.Unlock()
+			// A sweep can touch thousands of files during one outage.
+			tb.downloadPresentCache = nil
+			tb.downloadPresentUntil = time.Now().Add(time.Minute)
 			return err
 		}
-		tb.downloadPresentLoaded = true
 	}
-	tb.downloadPresentMu.Unlock()
-
-	torrentID := link
-	if after, ok := strings.CutPrefix(link, "torbox://"); ok {
-		parts := strings.SplitN(after, "/", 2)
-		if len(parts) > 0 {
-			torrentID = parts[0]
-		}
+	id, _, _ := strings.Cut(strings.TrimPrefix(link, "torbox://"), "/")
+	present, known := tb.downloadPresentCache[id]
+	if !known {
+		return errors.New("torrent absent from TorBox listing")
 	}
-
-	if err := ctx.Err(); err != nil {
-		return err
+	if !present {
+		return customerror.HosterUnavailableError
 	}
-	if present, ok := tb.downloadPresentCache.Load(torrentID); ok {
-		if !present.(bool) {
-			return customerror.HosterUnavailableError
-		}
-		return nil
-	}
-	return customerror.HosterUnavailableError
+	return nil
 }
 
 func (tb *Torbox) GetAvailableSlots() (int, error) {

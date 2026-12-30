@@ -41,6 +41,7 @@ func (r *Service) probeTorrentFile(ctx context.Context, entry *storage.Entry, fi
 		result.reason = "hoster_unavailable"
 		r.hearsay.ObserveTorrent(client.Config().Provider, file.InfoHash, false)
 	} else {
+		result.deferred = true
 		result.reason = "provider_probe_error"
 	}
 	return result

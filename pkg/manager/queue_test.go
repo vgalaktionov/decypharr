@@ -10,6 +10,7 @@ import (
 
 	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/sirrobot01/decypharr/internal/config"
+	"github.com/sirrobot01/decypharr/pkg/arr"
 	debridTypes "github.com/sirrobot01/decypharr/pkg/debrid/types"
 	"github.com/sirrobot01/decypharr/pkg/storage"
 )
@@ -117,5 +118,14 @@ func TestFileDeleteIgnoresNameTooLong(t *testing.T) {
 	}
 	if !cleaned {
 		t.Fatal("the rest of the cleanup did not run")
+	}
+}
+
+func TestIsolatedStagingOverridesArrDefaults(t *testing.T) {
+	uncached := true
+	instance := arr.Arr{Name: "tbmigration", SelectedDebrid: "other", DownloadUncached: &uncached}
+	req := NewTorrentRequest("other", "", nil, instance, config.DownloadActionDownload, &uncached, "callback", ImportTypeQBit, false)
+	if req.SelectedDebrid != "torbox" || req.DownloadUncached == nil || *req.DownloadUncached || req.Action != config.DownloadActionSymlink || req.CallBackUrl != "" || !uncached {
+		t.Fatal("unsafe staging request")
 	}
 }

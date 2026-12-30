@@ -17,12 +17,6 @@ import (
 )
 
 func (q *QBit) addMagnet(ctx context.Context, url string, arr arr.Arr, debrid string, action config.DownloadAction, callbackURL string, rmTrackerUrls, skipMultiSeason bool) error {
-	// Public cached verification may never inherit an uncached fallback.
-	if arr.Name == "tbmigration" {
-		cachedOnly := false
-		arr.DownloadUncached = &cachedOnly
-		debrid, action, callbackURL = "torbox", config.DownloadActionSymlink, ""
-	}
 	magnet, err := utils.GetMagnetFromUrl(url, rmTrackerUrls)
 	if err != nil {
 		return customerror.NewError(fmt.Errorf("error parsing magnet link: %w", err), http.StatusBadRequest, "invalid_magnet", false, false).Permanent()

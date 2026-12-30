@@ -55,6 +55,12 @@ type ImportRequest struct {
 
 func NewTorrentRequest(debrid string, downloadFolder string, magnet *utils.Magnet, arr arr.Arr, action config.DownloadAction, downloadUncached *bool, callBackUrl string, importType ImportType, skipMultiSeason bool) *ImportRequest {
 
+	// Both magnet and .torrent submissions, including Arr overrides.
+	if arr.Name == "tbmigration" {
+		arr.SelectedDebrid, arr.DownloadUncached = "torbox", new(bool)
+		downloadUncached, action, callBackUrl = arr.DownloadUncached, config.DownloadActionSymlink, ""
+	}
+
 	return &ImportRequest{
 		Id:               uuid.New().String(),
 		Status:           "started",
