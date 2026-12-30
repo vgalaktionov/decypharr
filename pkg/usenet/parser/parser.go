@@ -26,6 +26,7 @@ var ErrMoreRarDataNeeded = fmt.Errorf("rar: need more data")
 
 var (
 	ErrNoContent       = errors.New("no valid file groups found in NZB")
+	ErrPreviewArchive  = errors.New("unsupported preview archive")
 	ErrPreviewEmpty    = errors.New("no preview file")
 	ErrPreviewMultiple = errors.New("multiple preview files")
 )
@@ -1213,8 +1214,14 @@ func (p *NZBParser) detectFileTypeAndExtensionFromContent(data []byte) (storage.
 
 // PreviewFile retains the post's own filename. Normal Process renames a
 // single file to the NZB title, which would make an identity check circular.
-func (p *NZBParser) PreviewFile(ctx context.Context, groups map[string]*FileGroup) (storage.NZBFile, error) {
-	files, err := p.processFileGroups(ctx, groups, "")
+func (p *NZBParser) PreviewFile(ctx context.Context, groups map[string]*FileGroup, password string) (storage.NZBFile, error) {
+	// Do not feed supplied credentials to unsupported archive handlers.
+	for _, g := range groups {
+		if g.Type != storage.NZBFileTypeMedia && g.Type != storage.NZBFileTypeRar {
+			return storage.NZBFile{}, ErrPreviewArchive
+		}
+	}
+	files, err := p.processFileGroups(ctx, groups, password)
 	if err != nil {
 		return storage.NZBFile{}, err
 	}
@@ -1224,5 +1231,12 @@ func (p *NZBParser) PreviewFile(ctx context.Context, groups map[string]*FileGrou
 	if len(files) > 1 {
 		return storage.NZBFile{}, ErrPreviewMultiple
 	}
-	return files[0], nil
+	// The reader only needs the parsed per-file key and IV. Header-only
+	// encryption may leave a redundant archive key on a clear stored file.
+	f := files[0]
+	f.Password = ""
+	if !f.IsEncrypted && len(f.EncryptionIV) == 0 && f.FileType == storage.NZBFileTypeRar {
+		f.EncryptionKey = nil
+	}
+	return f, nil
 }

@@ -24,7 +24,16 @@ type NewsPlan struct {
 }
 
 func newsPlan(f *storage.NZBFile, offset int64) NewsPlan {
-	if f == nil || f.IsDeleted || f.IsEncrypted || len(f.EncryptionKey) > 0 || len(f.EncryptionIV) > 0 || f.StartOffset != 0 || offset < 0 || f.Size < diagnosticRange || offset > f.Size-diagnosticRange {
+	if f == nil || f.IsEncrypted || len(f.EncryptionKey) > 0 || len(f.EncryptionIV) > 0 {
+		return NewsPlan{}
+	}
+	return extentPlan(f, offset, f.Size)
+}
+
+// extentPlan validates stored article spans. Only an in-memory encrypted
+// preview can have more stored bytes than the logical file size.
+func extentPlan(f *storage.NZBFile, offset, storedSize int64) NewsPlan {
+	if f.IsDeleted || storedSize < f.Size || f.StartOffset != 0 || offset < 0 || f.Size < diagnosticRange || offset > f.Size-diagnosticRange {
 		return NewsPlan{}
 	}
 	archive := f.FileType == storage.NZBFileTypeRar && f.IsStored
@@ -36,7 +45,7 @@ func newsPlan(f *storage.NZBFile, offset int64) NewsPlan {
 	var next int64
 	p := NewsPlan{archive: archive}
 	for _, s := range f.Segments {
-		if s.MessageID == "" || strings.ContainsAny(s.MessageID, "\r\n\x00 ") || s.StartOffset != next || s.Bytes <= 0 || s.Bytes > f.Size-next || s.EndOffset != next+s.Bytes-1 || s.SegmentDataStart < 0 || (!archive && s.SegmentDataStart != 0) {
+		if s.MessageID == "" || strings.ContainsAny(s.MessageID, "\r\n\x00 ") || s.StartOffset != next || s.Bytes <= 0 || s.Bytes > storedSize-next || s.EndOffset != next+s.Bytes-1 || s.SegmentDataStart < 0 || (!archive && s.SegmentDataStart != 0) {
 			return NewsPlan{}
 		}
 		next += s.Bytes
@@ -48,7 +57,7 @@ func newsPlan(f *storage.NZBFile, offset int64) NewsPlan {
 			p.segments = append(p.segments, s)
 		}
 	}
-	if next != f.Size || len(p.segments) == 0 {
+	if next != storedSize || len(p.segments) == 0 {
 		return NewsPlan{}
 	}
 	p.Token = fmt.Sprintf("%s:%d:%x", f.FileType, len(p.segments), h.Sum(nil))

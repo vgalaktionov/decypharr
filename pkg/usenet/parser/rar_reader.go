@@ -231,6 +231,10 @@ func (p *RARParser) parseRAR5Stream(stream *rarReader, volumeIndex int, volumeNa
 				break
 			}
 
+			if encHeader.KdfCount > crypto.MaxKdfCount {
+				return nil, crypto.ErrInvalidData
+			}
+
 			// Derive key from password
 			keys := crypto.DeriveKeys([]byte(password), encHeader.Salt, encHeader.KdfCount)
 

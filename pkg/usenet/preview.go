@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 
 	"github.com/rs/zerolog"
+	"github.com/sirrobot01/decypharr/internal/crypto"
 	"github.com/sirrobot01/decypharr/internal/customerror"
 	"github.com/sirrobot01/decypharr/internal/nntp"
 	"github.com/sirrobot01/decypharr/pkg/storage"
@@ -94,6 +95,10 @@ func previewCause(stage previewReason, err error) previewReason {
 		return "no_file"
 	case errors.Is(err, parser.ErrPreviewMultiple):
 		return "multiple_files"
+	case errors.Is(err, parser.ErrPreviewArchive):
+		return "unsupported_archive"
+	case errors.Is(err, crypto.ErrBadPassword):
+		return "password"
 	case errors.Is(err, parser.ErrRAREncrypted):
 		return "encrypted"
 	case errors.Is(err, parser.ErrRARCompressed):
@@ -129,9 +134,27 @@ func previewCause(stage previewReason, err error) previewReason {
 	return stage + "_failed"
 }
 
+// Encrypted stored RARs map complete ciphertext blocks, including the
+// last block's padding. Validate the raw spans only for this in-memory
+// preview. Public News diagnostics must never infer a plaintext mapping.
+func previewPlan(f *storage.NZBFile, off int64) NewsPlan {
+	if !f.IsEncrypted {
+		return newsPlan(f, off)
+	}
+	if f.FileType != storage.NZBFileTypeRar || !f.IsStored ||
+		len(f.EncryptionKey) != crypto.AESKeySize || len(f.EncryptionIV) != crypto.BlockSize ||
+		off < 0 || off > f.Size-diagnosticRange {
+		return NewsPlan{}
+	}
+	storedSize := (f.Size + crypto.BlockSize - 1) &^ (crypto.BlockSize - 1)
+	return extentPlan(f, off, storedSize)
+}
+
 func previewLayout(f *storage.NZBFile) error {
 	switch {
-	case f.IsEncrypted || len(f.EncryptionKey) > 0 || len(f.EncryptionIV) > 0:
+	case f.IsEncrypted && (f.FileType != storage.NZBFileTypeRar || len(f.EncryptionKey) != crypto.AESKeySize || len(f.EncryptionIV) != crypto.BlockSize):
+		return previewReason("encrypted")
+	case !f.IsEncrypted && (len(f.EncryptionKey) > 0 || len(f.EncryptionIV) > 0):
 		return previewReason("encrypted")
 	case f.Size <= 100000000:
 		return previewReason("too_small")
@@ -141,7 +164,7 @@ func previewLayout(f *storage.NZBFile) error {
 		return previewReason("unsupported_extension")
 	case f.FileType != storage.NZBFileTypeMedia && (f.FileType != storage.NZBFileTypeRar || !f.IsStored):
 		return previewReason("unsupported_archive")
-	case newsPlan(f, 0).Token == "":
+	case previewPlan(f, 0).Token == "":
 		return previewReason("invalid_extents")
 	}
 	return nil
@@ -166,10 +189,8 @@ func (u *Usenet) PreviewNZB(ctx context.Context, content []byte, originalID, ori
 	if err != nil {
 		return nil, previewCause("parse", err)
 	}
-	if nzb.Password != "" {
-		return nil, previewReason("password")
-	}
-	value, err := a.PreviewFile(ctx, groups)
+	value, err := a.PreviewFile(ctx, groups, nzb.Password)
+	nzb.Password = ""
 	if err != nil {
 		return nil, previewCause("map", err)
 	}
@@ -185,7 +206,7 @@ func (u *Usenet) PreviewNZB(ctx context.Context, content []byte, originalID, ori
 		for _, s := range file.Segments[1:] {
 			if s.SegmentDataStart > 0 {
 				off := min(file.Size-diagnosticRange, max(int64(0), s.StartOffset-diagnosticRange/2))
-				result := u.CheckNews(ctx, newsPlan(file, off))
+				result := u.CheckNews(ctx, previewPlan(file, off))
 				switch {
 				case strings.HasPrefix(result, "430:"):
 					return nil, previewReason("boundary_430")
