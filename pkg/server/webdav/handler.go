@@ -26,9 +26,10 @@ const (
 )
 
 type Handler struct {
-	preview previewSlot
-	logger  *logger.RateLimitedLogger
-	manager *manager.Manager
+	playback map[string]proof // accessed under diagnosticSlot
+	preview  previewSlot
+	logger   *logger.RateLimitedLogger
+	manager  *manager.Manager
 }
 
 func NewHandler(mgr *manager.Manager) *Handler {
@@ -63,6 +64,7 @@ func (h *Handler) Routes() chi.Router {
 	// decided live per-request from config, so toggling UseAuth/EnableWebdavAuth
 	// takes effect without rebuilding the router (no restart).
 	r.Use(h.authMiddleware)
+	r.Post("/.health/v1/playback", h.playbackReport)
 	r.Post("/.health/v1/news/preview", h.preparePreview)
 	r.Get("/.health/v1/news/preview", h.servePreview)
 

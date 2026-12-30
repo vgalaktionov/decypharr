@@ -243,3 +243,46 @@ func uniqueIDs(ids []int) ([]int, error) {
 	slices.Sort(unique)
 	return slices.Compact(unique), nil
 }
+
+// PlaybackProfile allows the normal Arr search only under the public debrid
+// profile. A temporary catch-up profile, local tag or unreadable policy defers it.
+func (s *Service) PlaybackProfile(ctx context.Context, instance Arr, file LibraryFile) bool {
+	route := fmt.Sprintf("movie/%d", file.MovieID)
+	if instance.Type == Sonarr {
+		route = fmt.Sprintf("series/%d", file.SeriesID)
+	}
+	get := func(route string, v any) bool {
+		r, err := s.get(ctx, instance, "api/v3/"+route, v)
+		return err == nil && r.StatusCode == http.StatusOK
+	}
+	var title struct {
+		QualityProfileID int
+		Tags             []int
+	}
+	var profile struct{ Name string }
+	if !get(route, &title) || title.QualityProfileID <= 0 || title.Tags == nil ||
+		!get(fmt.Sprintf("qualityprofile/%d", title.QualityProfileID), &profile) || profile.Name != "Debrid 4K" {
+		return false
+	}
+	if len(title.Tags) > 0 {
+		var tags []struct {
+			ID    int
+			Label string
+		}
+		if !get("tag", &tags) {
+			return false
+		}
+		for _, id := range title.Tags {
+			found := false
+			for _, tag := range tags {
+				if tag.ID == id && tag.Label != "" && tag.Label != "local" {
+					found = true
+				}
+			}
+			if !found {
+				return false
+			}
+		}
+	}
+	return true
+}

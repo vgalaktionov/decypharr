@@ -73,8 +73,10 @@ func (handler *arrHandler) Reacquire(ctx context.Context, job Job, progress JobP
 	if err := progress.Update(StatusInvalidating, nil); err != nil {
 		return err
 	}
-	if err := handler.deleteArrFiles(ctx, instance, bindings); err != nil {
-		return err
+	if job.Playback == nil || len(job.Mutations) == 0 {
+		if err := handler.deleteArrFiles(ctx, instance, bindings, job); err != nil {
+			return err
+		}
 	}
 	var waitingStatus Status
 	switch job.Strategy {
@@ -92,7 +94,7 @@ func (handler *arrHandler) Reacquire(ctx context.Context, job Job, progress JobP
 	if err != nil {
 		return err
 	}
-	if handler.invalidator != nil && bindings[0].Confidence != ConfidenceLibraryFile {
+	if job.Playback == nil && handler.invalidator != nil && bindings[0].Confidence != ConfidenceLibraryFile {
 		invalidationJob := job
 		invalidationJob.Bindings = bindings
 		if err := handler.invalidator.InvalidateReacquire(ctx, invalidationJob); err != nil {
@@ -254,7 +256,10 @@ func mutationBindings(job Job) ([]Binding, error) {
 	return bindings, nil
 }
 
-func (handler *arrHandler) deleteArrFiles(ctx context.Context, instance arr.Arr, bindings []Binding) error {
+func (handler *arrHandler) deleteArrFiles(ctx context.Context, instance arr.Arr, bindings []Binding, job Job) error {
+	if job.Playback != nil && !playbackAllowed(instance, job, bindings) {
+		return ErrBindingUnsafe
+	}
 	byFileID := make(map[int]Binding, len(bindings))
 	for _, binding := range bindings {
 		if binding.ArrFileID <= 0 {
@@ -268,6 +273,9 @@ func (handler *arrHandler) deleteArrFiles(ctx context.Context, instance arr.Arr,
 		current, found, err := handler.arrs.LibraryFile(ctx, instance.Name, binding.ArrFileID)
 		if err != nil {
 			return err
+		}
+		if job.Playback != nil && (!found || current.Size != job.Playback.Size || !handler.arrs.PlaybackProfile(ctx, instance, current) || !job.Playback.valid(binding)) {
+			return ErrBindingUnsafe
 		}
 		if !found {
 			continue

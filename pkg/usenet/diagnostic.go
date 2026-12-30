@@ -124,3 +124,25 @@ func (p NewsPlan) check(ctx context.Context, fetch diagnosticFetch) string {
 func (u *Usenet) CheckNews(ctx context.Context, p NewsPlan) string {
 	return p.check(ctx, u.nntp.DiagnosticBody)
 }
+
+// RecoveryCheck is stricter than a diagnostic. Both configured providers
+// must participate in a missing result. Controls also exercise both pools.
+func (u *Usenet) RecoveryCheck(ctx context.Context, p NewsPlan, control bool) string {
+	if u.nntp == nil || !u.nntp.RecoveryProviders() {
+		return "inconclusive"
+	}
+	if control {
+		if len(p.segments) != 1 {
+			return "inconclusive"
+		}
+		for i := range 2 {
+			if p.check(ctx, func(ctx context.Context, id string) (int64, *nntp.YencMetadata, error) {
+				return u.nntp.ControlBody(ctx, id, i)
+			}) != "readable" {
+				return "inconclusive"
+			}
+		}
+		return "readable"
+	}
+	return u.CheckNews(ctx, p)
+}

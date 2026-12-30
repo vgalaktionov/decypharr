@@ -70,7 +70,7 @@ func (s *Service) enqueue(request Request, binding Binding) (*Job, error) {
 	}
 
 	var bindings []Binding
-	if binding.DownloadID != "" {
+	if binding.DownloadID != "" && request.playback == nil {
 		bindings = s.index.ByDownloadID(binding.ArrName, binding.DownloadID)
 	}
 	bindings = slices.DeleteFunc(bindings, func(binding Binding) bool {
@@ -80,7 +80,16 @@ func (s *Service) enqueue(request Request, binding Binding) (*Job, error) {
 		bindings = []Binding{binding}
 	}
 	now := s.now()
+	if request.playback != nil {
+		for _, prior := range s.jobs {
+			if prior.Playback != nil && prior.ArrName == binding.ArrName && len(prior.Bindings) == 1 && (prior.Bindings[0].ArrFileID == binding.ArrFileID || prior.EntryID == binding.EntryID && prior.FileID == binding.EntryFileID) && now.Sub(prior.CreatedAt) < 24*time.Hour {
+				s.jobsMu.Unlock()
+				return nil, ErrBindingUnsafe
+			}
+		}
+	}
 	job := Job{
+		Playback:   request.playback,
 		ID:         uuid.NewString(),
 		Status:     StatusQueued,
 		Cause:      request.Cause,
@@ -94,7 +103,11 @@ func (s *Service) enqueue(request Request, binding Binding) (*Job, error) {
 		CreatedAt:  now,
 		UpdatedAt:  now,
 	}
-	if err := s.jobRepository.Save(job); err != nil {
+	save := s.jobRepository.Save
+	if request.playback != nil {
+		save = s.jobRepository.SaveDurable
+	}
+	if err := save(job); err != nil {
 		s.jobsMu.Unlock()
 		return nil, err
 	}

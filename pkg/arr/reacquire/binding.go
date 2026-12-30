@@ -159,6 +159,7 @@ func (status Status) valid() bool {
 }
 
 type Request struct {
+	playback *Playback
 	EntryID  string   `json:"entryId"`
 	FileID   string   `json:"fileId"`
 	Cause    Cause    `json:"cause"`
@@ -181,6 +182,7 @@ func (request Request) validate() error {
 }
 
 type Job struct {
+	Playback               *Playback  `json:"playback,omitempty"`
 	ID                     string     `json:"id"`
 	Status                 Status     `json:"status"`
 	Cause                  Cause      `json:"cause"`

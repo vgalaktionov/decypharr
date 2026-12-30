@@ -23,11 +23,8 @@ func diagnosticRead(providers []config.UsenetProvider, read func(config.UsenetPr
 	if len(providers) < 1 || len(providers) > 2 {
 		return 0, nil, errors.New("unexpected diagnostic providers")
 	}
-	for i, p := range providers {
-		if !p.SSL || p.Port != 563 || p.Host != [2]string{"nntp.torbox.app", "reader.easyusenet.nl"}[i] ||
-			p.Backup != (i == 1) || p.Priority != i+1 {
-			return 0, nil, errors.New("unexpected diagnostic route")
-		}
+	if !diagnosticRoute(providers) {
+		return 0, nil, errors.New("unexpected diagnostic route")
 	}
 	n, meta, err := read(providers[0])
 	var e *Error
@@ -61,4 +58,23 @@ func (c *Client) diagnosticBodyOn(ctx context.Context, id string, p config.Usene
 		c.returnOrReleaseConn(conn, provider)
 	}
 	return int64(len(body)), meta, err
+}
+
+func diagnosticRoute(providers []config.UsenetProvider) bool {
+	for i, p := range providers {
+		if !p.SSL || p.Port != 563 || p.Host != [2]string{"nntp.torbox.app", "reader.easyusenet.nl"}[i] ||
+			p.Backup != (i == 1) || p.Priority != i+1 {
+			return false
+		}
+	}
+	return true
+}
+func (c *Client) RecoveryProviders() bool {
+	return c != nil && len(c.providers) == 2 && diagnosticRoute(c.providers)
+}
+func (c *Client) ControlBody(ctx context.Context, id string, i int) (int64, *YencMetadata, error) {
+	if !c.RecoveryProviders() || i < 0 || i > 1 || id == "" || strings.ContainsAny(id, "\r\n\x00 ") {
+		return 0, nil, errors.New("invalid control")
+	}
+	return c.diagnosticBodyOn(ctx, id, c.providers[i])
 }
