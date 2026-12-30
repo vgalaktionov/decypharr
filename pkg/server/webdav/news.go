@@ -16,8 +16,11 @@ import (
 var diagnosticSlot = make(chan struct{}, 1)
 
 func publicNews(e *storage.Entry, id, name string, size int64) bool {
-	if e == nil || !e.IsNZB() || id == "" || e.InfoHash != id || e.ActiveProvider != "usenet" ||
-		(e.Category != "sonarr" && e.Category != "radarr") {
+	return e != nil && (e.Category == "sonarr" || e.Category == "radarr") && newsFileMatches(e, id, name, size)
+}
+
+func newsFileMatches(e *storage.Entry, id, name string, size int64) bool {
+	if e == nil || !e.IsNZB() || id == "" || e.InfoHash != id || e.ActiveProvider != "usenet" {
 		return false
 	}
 	f, p := e.Files[name], e.GetActiveProvider()
@@ -28,6 +31,23 @@ func publicNews(e *storage.Entry, id, name string, size int64) bool {
 		return false
 	}
 	return p.Files[name] == nil || p.Files[name].Id == name
+}
+
+// A migration tag alone cannot establish ownership. Require the exact
+// currently indexed public symlink before exposing even a diagnostic plan.
+func (h *Handler) diagnosticNews(e *storage.Entry, id, name string, size int64) bool {
+	if e == nil || e.Category != "tbmigration" {
+		return publicNews(e, id, name, size)
+	}
+	if !newsFileMatches(e, id, name, size) || h.manager == nil || h.manager.ArrService() == nil {
+		return false
+	}
+	b, ok := h.manager.ArrService().Lookup(id, e.Files[name].ID)
+	if !ok {
+		return false
+	}
+	p := h.publicPlacement(b.LibraryPath)
+	return p != nil && p.entry.InfoHash == id && p.file.ID == e.Files[name].ID && p.ids == ""
 }
 
 // Authenticated HEAD only. Planning is local. A separate request pinned to
@@ -48,7 +68,7 @@ func (h *Handler) newsHead(info *manager.FileInfo, w http.ResponseWriter, r *htt
 	}
 	plan := func() usenet.NewsPlan {
 		e, err := h.manager.GetEntryByName(info.Parent(), info.Name())
-		if err != nil || !publicNews(e, info.InfoHash(), info.Name(), info.Size()) {
+		if err != nil || !h.diagnosticNews(e, info.InfoHash(), info.Name(), info.Size()) {
 			return usenet.NewsPlan{}
 		}
 		w.Header().Set("X-Decypharr-Placement", "usenet")

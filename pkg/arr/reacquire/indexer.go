@@ -17,13 +17,15 @@ import (
 
 // ManagedFile is the stable Decypharr-side identity used by the arr.Arr index.
 type ManagedFile struct {
-	EntryID     string `json:"entry_id"`
-	EntryName   string `json:"entry_name"`
-	EntryFolder string `json:"entry_folder"`
-	FileID      string `json:"file_id"`
-	FileName    string `json:"file_name"`
-	FileSize    int64  `json:"file_size"`
-	DownloadID  string `json:"download_id"`
+	ProviderFolder string `json:"-"`
+	Category       string `json:"-"`
+	EntryID        string `json:"entry_id"`
+	EntryName      string `json:"entry_name"`
+	EntryFolder    string `json:"entry_folder"`
+	FileID         string `json:"file_id"`
+	FileName       string `json:"file_name"`
+	FileSize       int64  `json:"file_size"`
+	DownloadID     string `json:"download_id"`
 }
 
 // ManagedCatalog exposes managed files without coupling pkg/arr to storage.

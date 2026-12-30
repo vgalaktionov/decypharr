@@ -606,3 +606,44 @@ func TestReconcileSkipsFilesOwnedByAnotherArr(t *testing.T) {
 		t.Fatalf("bindings = %#v, want only the free file", writer.replacement)
 	}
 }
+
+func TestProviderAliasExactPublicMatch(t *testing.T) {
+	const base = "/mnt/debrid/rd/"
+	key := targetFileKey{"pack", "file.mkv"}
+	tv := arr.LibraryFile{Path: "/data/media/tv/episode.mkv", Size: 123, SeriesID: 8}
+	movie := arr.LibraryFile{Path: "/data/media/movies/movie.mkv", Size: 123, MovieID: 9}
+	for _, tc := range []struct {
+		library                  arr.LibraryFile
+		view, provider, category string
+		size                     int64
+		ok                       bool
+	}{
+		{tv, "nzbs", "nzbs", "tbmigration", 123, true},
+		{tv, "torbox", "torbox", "", 123, true},
+		{tv, "torbox", "torbox", "sonarr", 123, true},
+		{movie, "torbox", "torbox", "", 123, true},
+		{movie, "nzbs", "nzbs", "radarr", 123, true},
+		{tv, "other", "other", "sonarr", 123, false},
+		{tv, "nzbs", "torbox", "sonarr", 123, false},
+		{tv, "nzbs", "nzbs", "tbmigration", 124, false},
+		{tv, "nzbs", "nzbs", "whisparr", 123, false},
+		{movie, "torbox", "torbox", "sonarr", 123, false},
+		{arr.LibraryFile{Path: "/data/media/private/f", Size: 123, SeriesID: 8}, "nzbs", "nzbs", "tbmigration", 123, false},
+	} {
+		file := ManagedFile{FileSize: tc.size, Category: tc.category, ProviderFolder: tc.provider}
+		index := map[targetFileKey][]ManagedFile{key: {file}}
+		target := base + tc.view + "/pack/file.mkv"
+		if _, ok := providerAlias(tc.library, target, base+"__all__", index); ok != tc.ok {
+			t.Fatal(tc)
+		}
+		for _, wrong := range []string{"/other" + target, base + tc.view + "/different/file.mkv", base + tc.view + "/pack/subdir/file.mkv"} {
+			if _, ok := providerAlias(tc.library, wrong, base+"__all__", index); ok {
+				t.Fatal("unrelated path accepted")
+			}
+		}
+		index[key] = append(index[key], file)
+		if _, ok := providerAlias(tc.library, target, base+"__all__", index); ok {
+			t.Fatal("ambiguous alias accepted")
+		}
+	}
+}

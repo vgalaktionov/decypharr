@@ -17,10 +17,22 @@ type Playback struct {
 	ModTime int64
 }
 
+func PublicLibraryOwner(path string) string {
+	if filepath.Clean(path) == path {
+		if strings.HasPrefix(path, "/data/media/tv/") {
+			return "sonarr"
+		}
+		if strings.HasPrefix(path, "/data/media/movies/") {
+			return "radarr"
+		}
+	}
+	return ""
+}
+
 func (p Playback) valid(b Binding) bool {
-	public := b.ArrName == "radarr" && b.ArrType == arr.Radarr && b.MovieID > 0 && strings.HasPrefix(b.LibraryPath, "/data/media/movies/") ||
-		b.ArrName == "sonarr" && b.ArrType == arr.Sonarr && b.SeriesID > 0 && len(b.EpisodeIDs) == 1 && strings.HasPrefix(b.LibraryPath, "/data/media/tv/")
-	if !public || !b.AuthorizesMutation() || filepath.Clean(b.LibraryPath) != b.LibraryPath || p.Size < 65536 ||
+	public := b.ArrName == "radarr" && b.ArrType == arr.Radarr && b.MovieID > 0 ||
+		b.ArrName == "sonarr" && b.ArrType == arr.Sonarr && b.SeriesID > 0 && len(b.EpisodeIDs) == 1
+	if !public || !b.AuthorizesMutation() || PublicLibraryOwner(b.LibraryPath) != b.ArrName || p.Size < 65536 ||
 		!strings.HasPrefix(p.Target, "/mnt/debrid/rd/") || filepath.Clean(p.Target) != p.Target || filepath.Base(p.Target) != b.EntryFileName {
 		return false
 	}

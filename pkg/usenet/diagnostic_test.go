@@ -130,3 +130,20 @@ func TestDiagnosticLargeArticles(t *testing.T) {
 		}
 	}
 }
+
+func TestNewsPlanRequiresMatchingMigrationManifest(t *testing.T) {
+	u := &Usenet{nzbStorage: &NZBStorage{metaDir: t.TempDir()}}
+	f := diagFile()
+	for _, category := range []string{"tbmigration", "whisparr", "sonarr"} {
+		if err := u.nzbStorage.AddNZB(&storage.NZB{ID: f.NzbID, Category: category, Files: []storage.NZBFile{*f}}); err != nil {
+			t.Fatal(err)
+		}
+		for _, claim := range []string{"tbmigration", "whisparr", "sonarr"} {
+			plan := u.NewsPlan(f.NzbID, claim, f.Name, f.Size, 99999)
+			want := claim == category && category != "whisparr"
+			if (plan.Token != "") != want || want && len(plan.segments) != 2 {
+				t.Fatalf("manifest %s claim %s", category, claim)
+			}
+		}
+	}
+}

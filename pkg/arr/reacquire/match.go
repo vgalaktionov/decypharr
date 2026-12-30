@@ -90,6 +90,10 @@ func matchLibraryFiles(library []arr.LibraryFile, managed []ManagedFile, managed
 			continue
 		}
 		if managedRoot != "." && !isUnder(target, managedRoot) {
+			if file, ok := providerAlias(libraryFile, target, managedRoot, byTarget); ok {
+				byFolder = append(byFolder, libraryMatch{library: libraryFile, managed: file, confidence: ConfidenceExactPath})
+				continue
+			}
 			stats.foreignTarget++
 			continue
 		}
@@ -129,6 +133,29 @@ func matchLibraryFiles(library []arr.LibraryFile, managed []ManagedFile, managed
 	stats.matchedSize = len(sized)
 	stats.conflicted += dropped
 	return append(matches, sized...), stats
+}
+
+// The migration also linked files under the provider views next to
+// __all__. Never apply the filename/size fallback outside the canonical root.
+func providerAlias(library arr.LibraryFile, target, root string, byTarget map[targetFileKey][]ManagedFile) (ManagedFile, bool) {
+	if filepath.Base(root) != "__all__" || !filepath.IsAbs(root) || library.Size <= 0 {
+		return ManagedFile{}, false
+	}
+	prefix := filepath.Dir(root) + string(os.PathSeparator)
+	rel, ok := strings.CutPrefix(target, prefix)
+	parts := strings.Split(rel, string(os.PathSeparator))
+	if !ok || len(parts) != 3 || (parts[0] != "nzbs" && parts[0] != "torbox") {
+		return ManagedFile{}, false
+	}
+	files := byTarget[targetFileKey{folder: parts[1], name: parts[2]}]
+	if len(files) != 1 {
+		return ManagedFile{}, false
+	}
+	file := files[0]
+	owner := PublicLibraryOwner(library.Path)
+	public := owner == "sonarr" && library.SeriesID > 0 || owner == "radarr" && library.MovieID > 0
+	return file, public && (file.Category == owner || file.Category == "tbmigration" || file.Category == "") &&
+		file.ProviderFolder == parts[0] && file.FileSize == library.Size
 }
 
 // resolveMatches keeps the candidates that bind one managed file to one Arr

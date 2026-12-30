@@ -102,13 +102,8 @@ type placement struct {
 }
 
 func (h *Handler) publicPlacement(path string) *placement {
-	root := "sonarr"
-	if strings.HasPrefix(path, "/data/media/movies/") {
-		root = "radarr"
-	} else if !strings.HasPrefix(path, "/data/media/tv/") {
-		return nil
-	}
-	if filepath.Clean(path) != path {
+	root := reacquire.PublicLibraryOwner(path)
+	if root == "" {
 		return nil
 	}
 	target, err := os.Readlink(path)
@@ -141,7 +136,7 @@ func (h *Handler) publicPlacement(path string) *placement {
 		if p.ids == "" {
 			return nil
 		}
-	} else if parts[0] == "torbox" || !publicNews(e, e.InfoHash, f.Name, f.Size) {
+	} else if parts[0] == "torbox" || e.Category == "" || !newsFileMatches(e, e.InfoHash, f.Name, f.Size) {
 		return nil
 	}
 	return p

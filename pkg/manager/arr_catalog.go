@@ -112,6 +112,13 @@ func (c managedArrCatalog) entryFiles(entry *storage.Entry, skips *catalogSkips)
 
 func entryManagedFiles(entry *storage.Entry, skips *catalogSkips) []reacquire.ManagedFile {
 	folder := entry.GetFolder()
+	var alias string
+	switch {
+	case entry.IsNZB() && entry.ActiveProvider == "usenet":
+		alias = EntryNZBFolder
+	case entry.IsTorrent() && entry.ActiveProvider == "torbox":
+		alias = "torbox"
+	}
 	files := make([]reacquire.ManagedFile, 0, len(entry.Files))
 	for fileName, file := range entry.Files {
 		if file == nil {
@@ -129,13 +136,15 @@ func entryManagedFiles(entry *storage.Entry, skips *catalogSkips) []reacquire.Ma
 			fileName = file.Name
 		}
 		files = append(files, reacquire.ManagedFile{
-			EntryID:     entry.InfoHash,
-			EntryName:   entry.Name,
-			EntryFolder: folder,
-			FileID:      file.ID,
-			FileName:    fileName,
-			FileSize:    file.Size,
-			DownloadID:  entry.InfoHash,
+			EntryID:        entry.InfoHash,
+			EntryName:      entry.Name,
+			EntryFolder:    folder,
+			ProviderFolder: alias,
+			Category:       entry.Category,
+			FileID:         file.ID,
+			FileName:       fileName,
+			FileSize:       file.Size,
+			DownloadID:     entry.InfoHash,
 		})
 	}
 	return files

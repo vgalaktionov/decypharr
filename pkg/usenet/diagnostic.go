@@ -70,7 +70,7 @@ func extentPlan(f *storage.NZBFile, offset, storedSize int64) NewsPlan {
 
 func (u *Usenet) NewsPlan(id, category, name string, size, offset int64) NewsPlan {
 	header, err := u.nzbStorage.GetNZBHeader(id)
-	if err != nil || header == nil || header.ID != id || header.Category != category || (category != "sonarr" && category != "radarr") {
+	if err != nil || header == nil || header.ID != id || header.Category != category || (category != "sonarr" && category != "radarr" && category != "tbmigration") {
 		return NewsPlan{}
 	}
 	matches := 0

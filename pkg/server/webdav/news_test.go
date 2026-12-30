@@ -22,6 +22,10 @@ func TestNewsGuard(t *testing.T) {
 		t.Fatal("remapped entry")
 	}
 	e.Providers["usenet"].ID = "entry"
+	e.Category = "tbmigration"
+	if publicNews(e, "entry", "file", 100) || new(Handler).diagnosticNews(e, "entry", "file", 100) {
+		t.Fatal("migration category alone authorized a diagnostic")
+	}
 	for _, category := range []string{"", "whisparr", "unexpected"} {
 		e.Category = category
 		if publicNews(e, "entry", "file", 100) {
