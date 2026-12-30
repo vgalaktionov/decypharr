@@ -67,6 +67,7 @@ type rawFile struct {
 type rawMetadata struct {
 	Type  string `xml:"type,attr"`
 	Value string `xml:",innerxml"`
+	Text  string `xml:",chardata"`
 }
 
 type rawHead struct {
@@ -126,7 +127,13 @@ func Decode(reader io.Reader) (*Manifest, error) {
 					return nil, fmt.Errorf("decode NZB manifest: unable to parse NZB metadata: %w", err)
 				}
 				for _, metadata := range head.Metadata {
-					manifest.Metadata[metadata.Type] = metadata.Value
+					// A password is XML text. Passing literal CDATA delimiters
+					// or entity escapes to the RAR reader changes its value.
+					if metadata.Type == "password" {
+						manifest.Metadata[metadata.Type] = metadata.Text
+					} else {
+						manifest.Metadata[metadata.Type] = metadata.Value
+					}
 				}
 				continue
 			}

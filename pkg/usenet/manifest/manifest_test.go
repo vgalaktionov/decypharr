@@ -376,3 +376,18 @@ func generatedNZB(fileCount, segmentsPerFile int) string {
 	builder.WriteString(`</nzb>`)
 	return builder.String()
 }
+
+func TestPasswordIsCharacterData(t *testing.T) {
+	for _, tc := range []struct{ xml, want string }{
+		{"<![CDATA[]]>", ""},
+		{"<![CDATA[ a&b ]]>", " a&b "},
+		{" a&amp;b ", " a&b "},
+		{"a&#x2b;<![CDATA[b]]>", "a+b"},
+	} {
+		doc := `<nzb><head><meta type="password">` + tc.xml + `</meta><meta type="title">a&amp;b</meta></head><file subject="video.mkv"><segments><segment bytes="20" number="1">example@test</segment></segments></file></nzb>`
+		m, err := Decode(strings.NewReader(doc))
+		if err != nil || m.Metadata["password"] != tc.want || m.Metadata["title"] != "a&amp;b" {
+			t.Fatal("incorrect XML metadata handling")
+		}
+	}
+}
