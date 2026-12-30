@@ -25,6 +25,7 @@ const (
 
 // Job represents a unified processing job for both torrents and NZBs
 type Job struct {
+	news           *newsReceipt // carries parse evidence across a queue restore
 	ID             string
 	Type           JobType
 	Request        *ImportRequest               // The original import request

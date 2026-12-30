@@ -87,6 +87,22 @@ func (m *Manager) processNZBJob(ctx context.Context, job *Job) error {
 	if _, err := m.queue.GetTorrent(job.Entry.InfoHash); err != nil {
 		return nil
 	}
+	app, id := job.Entry.Category, job.Entry.InfoHash
+	news := job.news
+	if news == nil {
+		news = newNewsReceipt()
+	}
+	if news != nil {
+		ctx = news.tracker.Context(ctx)
+	}
+	err := m.runNZBJob(ctx, job)
+	if news != nil {
+		m.recordNews(news, app, id, err == nil)
+	}
+	return err
+}
+
+func (m *Manager) runNZBJob(ctx context.Context, job *Job) error {
 	if job.NZBMeta == nil {
 		if job.Request == nil {
 			return fmt.Errorf("NZB job has no request or processing payload")

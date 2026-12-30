@@ -2,6 +2,7 @@ package manager
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -16,6 +17,8 @@ import (
 )
 
 func TestAddNewNZBQueuesBeforeNetworkParsing(t *testing.T) {
+	receipts := t.TempDir()
+	t.Setenv("EASYUSENET_RECEIPTS_DIR", receipts)
 	oldPath := config.GetMainPath()
 	config.SetConfigPath(t.TempDir())
 	t.Cleanup(func() { config.SetConfigPath(oldPath) })
@@ -122,6 +125,15 @@ func TestAddNewNZBQueuesBeforeNetworkParsing(t *testing.T) {
 	case <-processed:
 	case <-time.After(time.Second):
 		t.Fatal("queued NZB was not processed")
+	}
+	files, err := filepath.Glob(filepath.Join(receipts, "*.jsonl"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("missing job receipt: %v", err)
+	}
+	data, err := os.ReadFile(files[0])
+	var record newsRecord
+	if err != nil || json.Unmarshal(data, &record) != nil || record.Download != id || record.App != "sonarr" || record.Processed || record.Bodies+record.Stats != 0 {
+		t.Fatalf("unexpected failed receipt %+v", record)
 	}
 	failed, err := m.queue.GetTorrent(id)
 	if err != nil {

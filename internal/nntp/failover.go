@@ -14,9 +14,16 @@ import (
 // ExecuteWithFailover retries transient failures and changes providers.
 // Article failures exclude their backbone for the rest of the operation.
 func (c *Client) ExecuteWithFailover(ctx context.Context, workload Workload, fn func(conn *Connection) error) error {
+	return c.executeWithFailover(ctx, workload, false, fn)
+}
+
+func (c *Client) executeWithFailover(ctx context.Context, workload Workload, stat bool, fn func(conn *Connection) error) error {
 	if !workload.valid() {
 		return fmt.Errorf("invalid NNTP workload: %s", workload)
 	}
+	// Each invocation operates on one article. Only credit a backup that
+	// succeeded after a real primary 430 in this same operation.
+	var primaryMiss bool
 	var lastErr error
 	var exclusions providerExclusions
 	var previousHost string
@@ -46,6 +53,9 @@ func (c *Client) ExecuteWithFailover(ctx context.Context, workload Workload, fn 
 		err = c.safeExecute(conn, fn)
 		transient, excludeArticle, discard := false, false, false
 		if typed, ok := errors.AsType[*Error](err); ok {
+			if typed.Code == 430 && recoveryFrom(ctx).missing(provider, typed) {
+				primaryMiss = true
+			}
 			switch typed.Type {
 			case ErrorTypeArticleNotFound, ErrorTypeYencDecode:
 				excludeArticle = true
@@ -61,6 +71,9 @@ func (c *Client) ExecuteWithFailover(ctx context.Context, workload Workload, fn 
 			c.returnOrReleaseConn(conn, provider)
 		}
 		if err == nil {
+			if primaryMiss {
+				recoveryFrom(ctx).recovered(provider, stat)
+			}
 			return nil
 		}
 		if ctx.Err() != nil {

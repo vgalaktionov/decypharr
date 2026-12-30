@@ -71,13 +71,30 @@ func TestBackupOnlyFillsMissingArticles(t *testing.T) {
 	}
 	defer client.Close()
 	ids := []string{"<primary@test>", "<backup@test>"}
-	stat, err := client.BatchStat(t.Context(), ids)
+	tracker := &Recovery{Primary: providers[0].Host, Backup: providers[1].Host}
+	ctx := tracker.Context(t.Context())
+	stat, err := client.BatchStat(ctx, ids)
 	if err != nil || !stat.AllAvailable() {
 		t.Fatalf("stat=%v err=%v", stat, err)
 	}
+	if tracker.Stats.Load() != 1 {
+		t.Fatalf("batch credited %d checks", tracker.Stats.Load())
+	}
+	if _, _, err := client.Stat(ctx, WorkloadDownload, ids[1]); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := client.Stat(ctx, WorkloadDownload, "<neither@test>"); err == nil {
+		t.Fatal("missing at both")
+	}
+	if _, _, err := client.Stat(t.Context(), WorkloadDownload, ids[1]); err != nil {
+		t.Fatal(err)
+	}
+	if tracker.Stats.Load() != 2 {
+		t.Fatalf("credited failed or unrelated STAT")
+	}
 	for _, id := range ids {
 		var got []byte
-		err = client.ExecuteWithFailover(t.Context(), WorkloadStreamDemand, func(conn *Connection) error {
+		err = client.ExecuteWithFailover(ctx, WorkloadStreamDemand, func(conn *Connection) error {
 			var fetchErr error
 			got, fetchErr = conn.GetDecodedBody(id)
 			return fetchErr
@@ -85,6 +102,9 @@ func TestBackupOnlyFillsMissingArticles(t *testing.T) {
 		if err != nil || !bytes.Equal(got, data) {
 			t.Fatalf("delivery failed %v", err)
 		}
+	}
+	if tracker.Bodies.Load() != 1 {
+		t.Fatalf("credited %d payloads", tracker.Bodies.Load())
 	}
 	for i, pp := range client.orderedPools {
 		if pp.decodedBytes.Load() != uint64(len(data)) || pp.decodedBodies.Load() != 1 || pp.missingBodies.Load() != uint64(1-i) {

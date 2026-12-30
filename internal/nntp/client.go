@@ -1320,7 +1320,7 @@ func (c *Client) Stat(ctx context.Context, workload Workload, messageID string) 
 
 	var num int
 	var id string
-	err := c.ExecuteWithFailover(ctx, workload, func(conn *Connection) error {
+	err := c.executeWithFailover(ctx, workload, true, func(conn *Connection) error {
 		n, echoed, statErr := conn.Stat(messageID)
 		if statErr != nil {
 			return statErr
@@ -1333,6 +1333,7 @@ func (c *Client) Stat(ctx context.Context, workload Workload, messageID string) 
 }
 
 type batchStatState struct {
+	primaryMiss bool
 	sawNotFound bool
 	sawOtherErr bool
 	lastErr     error
@@ -1568,11 +1569,17 @@ func (c *Client) batchStatAcrossProviders(ctx context.Context, messageIDs []stri
 
 			res := providerResults[queryPos]
 			if res.Available {
+				if states[idx].primaryMiss {
+					recoveryFrom(ctx).recovered(provider, true)
+				}
 				results[idx] = res
 				continue
 			}
 
 			if nntpErr, ok := errors.AsType[*Error](res.Error); res.Error != nil && ok && nntpErr.Type == ErrorTypeArticleNotFound {
+				if recoveryFrom(ctx).missing(provider, nntpErr) {
+					states[idx].primaryMiss = true
+				}
 				states[idx].sawNotFound = true
 				excludeForArticleNotFound(&states[idx].exclusions, provider)
 			} else {

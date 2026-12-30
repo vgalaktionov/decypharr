@@ -129,8 +129,15 @@ func (m *Manager) rebuildQueuedNZBJob(entry *storage.Entry) (*Job, error) {
 	}
 	ctx, cancel := context.WithTimeout(m.ctx, m.usenetTimeout)
 	defer cancel()
+	news := newNewsReceipt()
+	if news != nil {
+		ctx = news.tracker.Context(ctx)
+	}
 	meta, groups, err := m.usenet.ParseWithID(ctx, entry.InfoHash, name, content, entry.Category)
 	if err != nil {
+		if news != nil {
+			m.recordNews(news, entry.Category, entry.InfoHash, false)
+		}
 		return nil, fmt.Errorf("usenet parse failed: %w", err)
 	}
 	if entry.Magnet != "" && sourcePath == entry.Magnet {
@@ -160,6 +167,7 @@ func (m *Manager) rebuildQueuedNZBJob(entry *storage.Entry) (*Job, error) {
 	job := NewJob(JobTypeNZB, req)
 	job.ID = entry.InfoHash
 	job.Entry = entry
+	job.news = news
 	job.NZBMeta = meta
 	job.NZBGroups = groups
 	return job, nil
