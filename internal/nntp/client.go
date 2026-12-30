@@ -27,14 +27,17 @@ import (
 
 // ProviderPool manages connections for a single provider using a LIFO stack
 type ProviderPool struct {
-	conns       []*connectionEntry // Stack: Push/Pop from end
-	mu          sync.Mutex         // Protects conns slice only
-	slots       chan struct{}      // Semaphore: capacity = max connections
-	waiting     [workloadCount]int // Protected by Client.waitMu
-	waitingMask atomic.Uint32
-	max         int
-	config      config.UsenetProvider
-	activeConns sync.Map // *Connection → struct{}; tracks checked-out connections for force-close on shutdown
+	decodedBodies atomic.Uint64
+	decodedBytes  atomic.Uint64
+	missingBodies atomic.Uint64
+	conns         []*connectionEntry // Stack: Push/Pop from end
+	mu            sync.Mutex         // Protects conns slice only
+	slots         chan struct{}      // Semaphore: capacity = max connections
+	waiting       [workloadCount]int // Protected by Client.waitMu
+	waitingMask   atomic.Uint32
+	max           int
+	config        config.UsenetProvider
+	activeConns   sync.Map // *Connection → struct{}; tracks checked-out connections for force-close on shutdown
 
 	// Dial cooldown: consecutive createConnection failures arm a backoff
 	// window during which the any-provider scan routes around this provider
@@ -924,9 +927,8 @@ func (c *Client) createConnection(ctx context.Context, provider config.UsenetPro
 	if provider.SSL {
 		// Dial with TLS directly if possible, or Dial then Wrap
 		tlsConfig := &tls.Config{
-			ServerName:         provider.Host,
-			InsecureSkipVerify: true,
-			MinVersion:         tls.VersionTLS12,
+			ServerName: provider.Host,
+			MinVersion: tls.VersionTLS12,
 		}
 		// Use tls.Dialer for simpler timeout handling
 		tlsDialer := &tls.Dialer{
@@ -1237,15 +1239,20 @@ func (c *Client) Stats() map[string]any {
 		totalMax += maxC
 
 		providerInfo := map[string]any{
-			"id":              p.ID(),
-			"host":            p.Host,
-			"username":        p.Username,
-			"port":            p.Port,
-			"max_connections": maxC,
-			"active":          active,
-			"idle":            idle,
-			"ssl":             p.SSL,
-			"waiting":         c.providerWaiting(pp),
+			"id":                   p.ID(),
+			"host":                 p.Host,
+			"username":             p.Username,
+			"port":                 p.Port,
+			"max_connections":      maxC,
+			"backup":               p.Backup,
+			"priority":             p.Priority,
+			"decoded_bodies_total": pp.decodedBodies.Load(),
+			"decoded_bytes_total":  pp.decodedBytes.Load(),
+			"body_430_total":       pp.missingBodies.Load(),
+			"active":               active,
+			"idle":                 idle,
+			"ssl":                  p.SSL,
+			"waiting":              c.providerWaiting(pp),
 		}
 
 		// Add speed test result if available

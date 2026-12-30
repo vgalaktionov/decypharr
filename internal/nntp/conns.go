@@ -482,11 +482,20 @@ func (c *Connection) readBodyBuffered(dst []byte, source BodyBuffer, pooled bool
 		return res, classifyTransferError("streaming yenc decode failed", err)
 	}
 	if res.StatusCode != 222 {
+		if c.pool != nil && res.StatusCode == 430 {
+			c.pool.missingBodies.Add(1)
+		}
 		if pooled {
 			putBodyBuf(res.Data)
 		}
 		res.Data = nil
 		return res, classifyNNTPError(res.StatusCode, res.Message)
+	}
+	// Count verified payloads on both single and pipelined reads, before
+	// buffers are returned. This excludes wire overhead and STAT checks.
+	if c.pool != nil {
+		c.pool.decodedBodies.Add(1)
+		c.pool.decodedBytes.Add(uint64(len(res.Data)))
 	}
 	return res, nil
 }

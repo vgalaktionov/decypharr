@@ -31,7 +31,7 @@ func publicNews(e *storage.Entry, id, name string, size int64) bool {
 }
 
 // Authenticated HEAD only. Planning is local. A separate request pinned to
-// that plan can consume at most four BODYs, one at a time.
+// that plan can consume at most four articles per provider, one at a time.
 func (h *Handler) newsHead(info *manager.FileInfo, w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")

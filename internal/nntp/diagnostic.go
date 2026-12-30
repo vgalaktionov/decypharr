@@ -4,19 +4,41 @@ import (
 	"context"
 	"errors"
 	"strings"
+
+	"github.com/sirrobot01/decypharr/internal/config"
 )
 
-// DiagnosticBody performs exactly one BODY without reader caches, retries,
-// provider failover or a separate pool. Never return the article contents.
+// DiagnosticBody bypasses reader caches. The public monitor budgets one
+// BODY per provider. Only an explicit 430 can advance to the backup.
 func (c *Client) DiagnosticBody(ctx context.Context, id string) (int64, *YencMetadata, error) {
+	if c == nil || id == "" || strings.ContainsAny(id, "\r\n\x00 ") {
+		return 0, nil, errors.New("diagnostic unavailable")
+	}
+	return diagnosticRead(c.providers, func(p config.UsenetProvider) (int64, *YencMetadata, error) {
+		return c.diagnosticBodyOn(ctx, id, p)
+	})
+}
+
+func diagnosticRead(providers []config.UsenetProvider, read func(config.UsenetProvider) (int64, *YencMetadata, error)) (int64, *YencMetadata, error) {
+	if len(providers) < 1 || len(providers) > 2 {
+		return 0, nil, errors.New("unexpected diagnostic providers")
+	}
+	for i, p := range providers {
+		if !p.SSL || p.Port != 563 || p.Host != [2]string{"nntp.torbox.app", "reader.easyusenet.nl"}[i] ||
+			p.Backup != (i == 1) || p.Priority != i+1 {
+			return 0, nil, errors.New("unexpected diagnostic route")
+		}
+	}
+	n, meta, err := read(providers[0])
+	var e *Error
+	if len(providers) == 2 && errors.As(err, &e) && e.Type == ErrorTypeArticleNotFound && e.Code == 430 {
+		return read(providers[1])
+	}
+	return n, meta, err
+}
+
+func (c *Client) diagnosticBodyOn(ctx context.Context, id string, p config.UsenetProvider) (int64, *YencMetadata, error) {
 	invalid := errors.New("diagnostic unavailable")
-	if c == nil || len(c.providers) != 1 || id == "" || strings.ContainsAny(id, "\r\n\x00 ") {
-		return 0, nil, invalid
-	}
-	p := c.providers[0]
-	if !strings.HasSuffix(strings.ToLower(p.Host), ".torbox.app") || !p.SSL || p.Port != 563 {
-		return 0, nil, invalid
-	}
 	conn, provider, err := c.getConnectionFromProvider(ctx, WorkloadBackground, p)
 	if err != nil {
 		return 0, nil, err
