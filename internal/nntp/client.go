@@ -1014,11 +1014,29 @@ func (c *Client) reaper() {
 	ticker := time.NewTicker(timeouts.ReaperInterval)
 	defer ticker.Stop()
 
-	for range ticker.C {
+	// Keep aggregate usage observable even on installations without a UI
+	// account. Never log the provider ID (it contains the login) or articles.
+	last := make([]uint64, len(c.orderedPools))
+	var nextReport time.Time
+	for now := range ticker.C {
 		if c.closed.Load() {
 			return
 		}
 		c.reapIdleConnections()
+		if len(last) < 2 || now.Before(nextReport) {
+			continue
+		}
+		nextReport = now.Add(time.Minute)
+		for i, pp := range c.orderedPools {
+			bodies, missing := pp.decodedBodies.Load(), pp.missingBodies.Load()
+			if last[i] == bodies+missing {
+				continue
+			}
+			last[i] = bodies + missing
+			c.logger.Info().Bool("backup", pp.config.Backup).Int("priority", pp.config.Priority).
+				Uint64("decoded_bodies_total", bodies).Uint64("decoded_bytes_total", pp.decodedBytes.Load()).
+				Uint64("body_430_total", missing).Msg("NNTP provider totals")
+		}
 	}
 }
 
