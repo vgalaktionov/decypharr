@@ -13,6 +13,10 @@ import (
 
 const diagnosticRange int64 = 65536
 
+// Some direct media posts use 3,000,000-byte yEnc parts. Apply the same
+// cap to the stored extent (including archive prefix) and the decoded BODY.
+const diagnosticArticleLimit int64 = 4 << 20
+
 // Use the reader's logical output extents, never NZB XML sizes or volume names.
 // For stored RARs these already exclude headers and span reordered volumes.
 // A historical manifest can include estimates. A 430 identifies an unavailable
@@ -51,7 +55,7 @@ func extentPlan(f *storage.NZBFile, offset, storedSize int64) NewsPlan {
 		next += s.Bytes
 		fmt.Fprintf(h, "%q/%d/%d/%d/", s.MessageID, s.Number, s.Bytes, s.SegmentDataStart)
 		if next > offset && s.StartOffset < offset+diagnosticRange {
-			if len(p.segments) >= 4 || s.SegmentDataStart > 2<<20 || s.Bytes > (2<<20)-s.SegmentDataStart {
+			if len(p.segments) >= 4 || s.SegmentDataStart > diagnosticArticleLimit || s.Bytes > (diagnosticArticleLimit)-s.SegmentDataStart {
 				return NewsPlan{}
 			}
 			p.segments = append(p.segments, s)
@@ -105,7 +109,7 @@ func (p NewsPlan) check(ctx context.Context, fetch diagnosticFetch) string {
 			}
 			return "inconclusive"
 		}
-		if m == nil || n <= 0 || n > 2<<20 || m.PartSize != n || m.Size < n || m.Offset < 0 || m.Offset > m.Size-n ||
+		if m == nil || n <= 0 || n > diagnosticArticleLimit || m.PartSize != n || m.Size < n || m.Offset < 0 || m.Offset > m.Size-n ||
 			m.Begin != m.Offset+1 || m.End != m.Offset+n || s.SegmentDataStart+s.Bytes > n ||
 			(!p.archive && (n != s.Bytes || m.Offset != s.StartOffset)) {
 			return "mismatch"

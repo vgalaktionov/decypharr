@@ -91,3 +91,42 @@ func TestNewsMediaAndLimit(t *testing.T) {
 		t.Fatal("more than four articles")
 	}
 }
+
+func TestDiagnosticLargeArticles(t *testing.T) {
+	for _, size := range []int64{3000000, diagnosticArticleLimit, diagnosticArticleLimit + 1} {
+		for _, prefix := range []int64{0, 512} {
+			length := size - prefix
+			f := &storage.NZBFile{FileType: storage.NZBFileTypeMedia, Size: length, Segments: []storage.NZBSegment{
+				{MessageID: "part", Bytes: length, EndOffset: length - 1, SegmentDataStart: prefix},
+			}}
+			if prefix != 0 {
+				f.FileType = storage.NZBFileTypeRar
+				f.IsStored = true
+			}
+			p := newsPlan(f, 0)
+			if size > diagnosticArticleLimit {
+				if p.Token != "" {
+					t.Fatal("accepted oversized stored extent")
+				}
+				continue
+			}
+			for _, n := range []int64{size, size - 1, diagnosticArticleLimit + 1} {
+				want := "mismatch"
+				if n == size {
+					want = "readable"
+				}
+				got := p.check(context.Background(), func(context.Context, string) (int64, *nntp.YencMetadata, error) {
+					return n, &nntp.YencMetadata{Size: n, PartSize: n, Begin: 1, End: n}, nil
+				})
+				if got != want {
+					t.Fatalf("size=%d prefix=%d decoded=%d got %q want %q", size, prefix, n, got, want)
+				}
+			}
+			if got := p.check(context.Background(), func(context.Context, string) (int64, *nntp.YencMetadata, error) {
+				return 0, nil, &nntp.Error{Type: nntp.ErrorTypeArticleNotFound, Code: 430}
+			}); got != "430:1" {
+				t.Fatalf("missing article: %s", got)
+			}
+		}
+	}
+}
