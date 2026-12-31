@@ -345,3 +345,17 @@ func TestSubjectlessArchiveVolumesKeepTheirOwnSegments(t *testing.T) {
 		}
 	}
 }
+
+func TestConflictingMediaGroupsCannotPublishOneName(t *testing.T) {
+	backend := &fakeArticleBackend{bodySize: 16}
+	p := NewParserWithSource(newArticleBroker(backend, 2, 1<<20), 2, zerolog.Nop())
+	groups := make(map[string]*FileGroup)
+	for i, id := range []string{"head", "continuation"} {
+		groups[id] = &FileGroup{BaseName: "episode", ActualFilename: "episode.mkv", Type: storage.NZBFileTypeMedia,
+			Files: []manifest.File{{Number: i + 1, Filename: "episode.mkv", Segments: []manifest.Segment{{Number: 1, MessageID: id, Bytes: 16}}}}}
+	}
+	files, err := p.processFileGroups(t.Context(), groups, "")
+	if !errors.Is(err, ErrDuplicateMediaName) || len(files) != 0 {
+		t.Fatalf("got %d files, error %v", len(files), err)
+	}
+}

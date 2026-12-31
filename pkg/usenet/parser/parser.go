@@ -25,10 +25,11 @@ import (
 var ErrMoreRarDataNeeded = fmt.Errorf("rar: need more data")
 
 var (
-	ErrNoContent       = errors.New("no valid file groups found in NZB")
-	ErrPreviewArchive  = errors.New("unsupported preview archive")
-	ErrPreviewEmpty    = errors.New("no preview file")
-	ErrPreviewMultiple = errors.New("multiple preview files")
+	ErrDuplicateMediaName = errors.New("multiple NZB files resolve to the same media filename")
+	ErrNoContent          = errors.New("no valid file groups found in NZB")
+	ErrPreviewArchive     = errors.New("unsupported preview archive")
+	ErrPreviewEmpty       = errors.New("no preview file")
+	ErrPreviewMultiple    = errors.New("multiple preview files")
 )
 
 var (
@@ -730,6 +731,11 @@ func (p *NZBParser) processFileGroups(ctx context.Context, groups map[string]*Fi
 	// archive input must remain visible to the caller (and later repair path).
 	var files []storage.NZBFile
 	var groupErrors []error
+	// A split archive must have been joined by its headers before this
+	// point. The entry index stores one size per name, while the reader
+	// looks up the first match. Never publish two streams under one name,
+	// even if a later size filter would hide the smaller fragment.
+	names := make(map[string]bool)
 	for _, result := range results {
 		if result.err != nil {
 			groupErrors = append(groupErrors, fmt.Errorf("process file group %q: %w", result.group, result.err))
@@ -737,6 +743,10 @@ func (p *NZBParser) processFileGroups(ctx context.Context, groups map[string]*Fi
 		}
 		for _, f := range result.files {
 			if f != nil {
+				if names[f.Name] && utils.IsMediaFile(f.Name) {
+					return nil, ErrDuplicateMediaName
+				}
+				names[f.Name] = true
 				files = append(files, *f)
 				// Count types
 				switch f.FileType {
