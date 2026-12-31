@@ -641,6 +641,38 @@ func (tb *Torbox) fetchDownloadLink(ctx context.Context, account *account.Accoun
 	return dl, nil
 }
 
+// ConfirmTorrentMissing protects local paths when offset pagination skips a
+// row. Only a specific error from the individual, uncached lookup is proof.
+func (tb *Torbox) ConfirmTorrentMissing(ctx context.Context, id string) bool {
+	n, err := strconv.ParseUint(id, 10, 64)
+	if err != nil || n == 0 {
+		return false
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, tb.Host+"/api/torrents/mylist?id="+id+"&bypass_cache=true", nil)
+	if err != nil {
+		return false
+	}
+	resp, err := tb.client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer request.DrainAndClose(resp.Body)
+	if resp.StatusCode != http.StatusNotFound {
+		return false
+	}
+	// TorBox also returns success:true with 404 ITEM_NOT_FOUND and data:{}.
+	const limit = 8192
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil || len(raw) > limit {
+		return false
+	}
+	var result struct {
+		Error string         `json:"error"`
+		Data  map[string]any `json:"data"`
+	}
+	return json.Unmarshal(raw, &result) == nil && result.Error == "ITEM_NOT_FOUND" && len(result.Data) == 0
+}
+
 func (tb *Torbox) GetTorrents() ([]*types.Torrent, error) {
 	offset := 0
 	allTorrents := make([]*types.Torrent, 0)

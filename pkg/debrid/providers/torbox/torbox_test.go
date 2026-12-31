@@ -1,6 +1,7 @@
 package torbox
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -69,6 +70,59 @@ func TestSubmissionRequestsUseDedicatedClient(t *testing.T) {
 	defer mu.Unlock()
 	if !slices.Equal(lanes, []string{"submit", "submit"}) {
 		t.Fatalf("request lanes = %v, want dedicated submission lane", lanes)
+	}
+}
+
+func TestConfirmTorrentMissing(t *testing.T) {
+	config.Reset()
+	config.SetConfigPath(t.TempDir())
+	t.Cleanup(config.Reset)
+	const missing = `{"success":true,"error":"ITEM_NOT_FOUND","data":{}}`
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		want   bool
+	}{
+		{"missing", 404, missing, true},
+		{"missing with null", 404, `{"success":false,"error":"ITEM_NOT_FOUND","data":null}`, true},
+		{"contradictory data", 404, `{"error":"ITEM_NOT_FOUND","data":{"id":17}}`, false},
+		{"account", 404, `{"error":"USER_NOT_FOUND"}`, false},
+		{"endpoint", 404, `{"error":"ENDPOINT_NOT_FOUND","detail":"ITEM_NOT_FOUND"}`, false},
+		{"proxy", 404, "<html>not found</html>", false},
+		{"too large", 404, missing + strings.Repeat(" ", 8192), false},
+		{"invalid", 404, missing + "!", false},
+		{"rate limit", 429, missing, false},
+		{"outage", 503, missing, false},
+		{"wrong status", 200, missing, false},
+		{"present", 200, `{"success":true,"data":[{"id":17}]}`, false},
+		{"empty", 200, `{"success":true,"data":[]}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, tc.body)
+			}))
+			defer server.Close()
+			if got := testTorbox(server.URL).ConfirmTorrentMissing(t.Context(), "17"); got != tc.want {
+				t.Fatalf("confirmed = %v, want %v", got, tc.want)
+			}
+		})
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("unexpected request for invalid or cancelled check")
+	}))
+	defer server.Close()
+	tb := testTorbox(server.URL)
+	for _, id := range []string{"", "0", "-1", "12&offset=0"} {
+		if tb.ConfirmTorrentMissing(t.Context(), id) {
+			t.Fatal("invalid ID accepted")
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if tb.ConfirmTorrentMissing(ctx, "17") {
+		t.Fatal("cancellation accepted as deletion")
 	}
 }
 

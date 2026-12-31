@@ -2,10 +2,13 @@ package manager
 
 import (
 	"context"
+	"errors"
+	"math/rand/v2"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/sirrobot01/appendstore"
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/utils"
 	debrid "github.com/sirrobot01/decypharr/pkg/debrid/common"
@@ -63,7 +66,7 @@ func (m *Manager) refreshTorrents(ctx context.Context, provider string, debridCl
 }
 
 // doRefreshTorrents performs the actual refresh logic
-func (m *Manager) doRefreshTorrents(_ context.Context, provider string, debridClient debrid.Client) error {
+func (m *Manager) doRefreshTorrents(ctx context.Context, provider string, debridClient debrid.Client) error {
 	remote, err := debridClient.GetTorrents()
 	if err != nil {
 		m.logger.Error().Err(err).Str("debrid", provider).Msg("Failed to get remote")
@@ -88,7 +91,8 @@ func (m *Manager) doRefreshTorrents(_ context.Context, provider string, debridCl
 	}
 
 	// Detect changes by streaming through cached entries
-	newTorrents, torrentsToUpdate, torrentsToDelete, err := m.detectTorrentChanges(provider, remoteTorrentsByHash)
+	verifier, _ := debridClient.(torrentRemovalVerifier)
+	newTorrents, torrentsToUpdate, torrentsToDelete, err := m.detectTorrentChanges(ctx, provider, remoteTorrentsByHash, verifier)
 	if err != nil {
 		return err
 	}
@@ -121,8 +125,16 @@ func (m *Manager) doRefreshTorrents(_ context.Context, provider string, debridCl
 	return nil
 }
 
+type torrentRemovalVerifier interface {
+	ConfirmTorrentMissing(context.Context, string) bool
+}
+
+// Bound extra API work even if a whole page disappears. Unchecked entries
+// stay published and are reconsidered by the next ordinary refresh.
+const maxRemovalChecks = 20
+
 // detectTorrentChanges streams through cached entries and detects what changed
-func (m *Manager) detectTorrentChanges(provider string, remoteTorrentsByHash map[string]*types.Torrent) (
+func (m *Manager) detectTorrentChanges(ctx context.Context, provider string, remoteTorrentsByHash map[string]*types.Torrent, verifier torrentRemovalVerifier) (
 	newTorrents []*types.Torrent,
 	torrentsToUpdate []*storage.Entry,
 	torrentsToDelete []string,
@@ -132,6 +144,16 @@ func (m *Manager) detectTorrentChanges(provider string, remoteTorrentsByHash map
 	torrentsToUpdate = make([]*storage.Entry, 0, 100)
 	torrentsToDelete = make([]string, 0, 10)
 	cachedInfoHashes := make(map[string]bool, len(remoteTorrentsByHash))
+	type candidate struct{ hash, id string }
+	var missing []candidate
+	remove := func(entry *storage.Entry) {
+		entry.RemoveProvider(provider, nil)
+		if len(entry.Providers) == 0 {
+			torrentsToDelete = append(torrentsToDelete, entry.InfoHash)
+		} else {
+			torrentsToUpdate = append(torrentsToUpdate, entry)
+		}
+	}
 
 	err = m.storage.ForEachBatch(refreshBatchSize, func(batch []*storage.Entry) error {
 		for _, entry := range batch {
@@ -142,11 +164,10 @@ func (m *Manager) detectTorrentChanges(provider string, remoteTorrentsByHash map
 
 			if placementOnDebrid {
 				if !onRemote {
-					entry.RemoveProvider(provider, nil)
-					if len(entry.Providers) == 0 {
-						torrentsToDelete = append(torrentsToDelete, entry.InfoHash)
-					} else {
-						torrentsToUpdate = append(torrentsToUpdate, entry)
+					if verifier == nil {
+						remove(entry)
+					} else if oldPlacement.ID != "" {
+						missing = append(missing, candidate{entry.InfoHash, oldPlacement.ID})
 					}
 				} else if oldPlacement.NeedsUpdate(currentTorrent) {
 					// currentTorrent has changes for this provider - update placement info
@@ -165,6 +186,40 @@ func (m *Manager) detectTorrentChanges(provider string, remoteTorrentsByHash map
 	if err != nil {
 		m.logger.Error().Err(err).Msg("Failed to stream cached remote")
 		return nil, nil, nil, err
+	}
+
+	// Never perform network I/O inside the storage iterator. Re-read after
+	// lookup so an intervening replacement cannot be removed by its old ID.
+	if len(missing) > 0 {
+		checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		// Vary the sample on large omissions so persistent unknowns do not
+		// permanently block checks of later records.
+		if len(missing) > maxRemovalChecks {
+			rand.Shuffle(len(missing), func(i, j int) { missing[i], missing[j] = missing[j], missing[i] })
+		}
+		checked := 0
+		var confirmed []candidate
+		for _, c := range missing {
+			if checked >= maxRemovalChecks || checkCtx.Err() != nil {
+				break
+			}
+			checked++
+			if verifier.ConfirmTorrentMissing(checkCtx, c.id) && checkCtx.Err() == nil {
+				confirmed = append(confirmed, c)
+			}
+		}
+		for _, c := range confirmed {
+			entry, err := m.storage.Get(c.hash)
+			if err != nil {
+				continue
+			}
+			if p := entry.Providers[provider]; p != nil && p.ID == c.id {
+				remove(entry)
+			}
+		}
+		m.logger.Info().Str("debrid", provider).Int("omitted", len(missing)).Int("checked", checked).
+			Int("confirmed_missing", len(confirmed)).Msg("Verified torrent listing omissions")
 	}
 
 	// Check for brand new torrents (not in cache at all)
@@ -334,7 +389,10 @@ func (m *Manager) processSyncTorrent(t *types.Torrent) (*storage.Entry, error) {
 	// Note: This is a database read per torrent - could be optimized with batch reads
 	// or an in-memory cache, but storage.GetReader is likely fast (indexed by InfoHash)
 	mt, err := m.storage.Get(t.InfoHash)
-	if err != nil {
+	if err != nil && !errors.Is(err, appendstore.ErrKeyNotFound) {
+		return nil, err
+	}
+	if errors.Is(err, appendstore.ErrKeyNotFound) {
 		// Create new managed torrent
 		var magnet *utils.Magnet
 		if t.Magnet == nil || t.Magnet.Link == "" {
