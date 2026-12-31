@@ -2,7 +2,6 @@ package rclone
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -10,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -28,18 +28,17 @@ const (
 
 // Manager handles the rclone RC server and provides mount operations
 type Manager struct {
-	cmd           *exec.Cmd
-	configDir     string
-	logger        zerolog.Logger
-	ctx           context.Context
-	cancel        context.CancelFunc
-	serverReady   chan struct{}
-	serverStarted atomic.Bool
-	info          atomic.Pointer[MountInfo]
-	manager       *manager.Manager
-	webdavURL     string
-
-	client *rclone.Client
+	mu         sync.Mutex
+	done       chan struct{}
+	failed     chan error
+	healthFile string
+	policy     probePolicy
+	ready      atomic.Bool
+	logger     zerolog.Logger
+	cancel     context.CancelFunc
+	info       atomic.Pointer[MountInfo]
+	webdavURL  string
+	client     *rclone.Client
 }
 
 type MountInfo struct {
@@ -62,7 +61,7 @@ type RCResponse struct {
 }
 
 // NewManager creates a new rclone RC manager
-func NewManager(manager *manager.Manager) *Manager {
+func NewManager(_ *manager.Manager) *Manager {
 
 	mainCfg := config.Get()
 	cfg := mainCfg.Mount
@@ -94,29 +93,61 @@ func NewManager(manager *manager.Manager) *Manager {
 		webdavUrl += "/"
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	rcServer := fmt.Sprintf("http://localhost:%s", cfg.Rclone.Port)
+	rcServer := fmt.Sprintf("http://127.0.0.1:%s", cfg.Rclone.Port)
 	rcloneClient := rclone.NewClient(rcServer, "", "", _logger)
 
 	m := &Manager{
-		configDir:   configDir,
-		logger:      _logger,
-		ctx:         ctx,
-		cancel:      cancel,
-		client:      rcloneClient,
-		serverReady: make(chan struct{}),
-		webdavURL:   webdavUrl,
-		manager:     manager,
+		failed:     make(chan error, 1),
+		healthFile: os.Getenv("RCLONE_MOUNT_HEALTH_FILE"),
+		policy:     probePolicy{interval: 30 * time.Second, deadline: 20 * time.Second, unhealthy: 5 * time.Minute},
+		logger:     _logger,
+		client:     rcloneClient,
+		webdavURL:  webdavUrl,
 	}
 	return m
 }
 
-// Start starts the rclone RC server
-func (m *Manager) Start(ctx context.Context) error {
-	cfg := config.Get().Mount
-	if m.serverStarted.Load() {
+// Start owns exactly one supervisor across child restarts.
+func (m *Manager) Start(parent context.Context) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.done != nil {
 		return nil
 	}
+	ctx, cancel := context.WithCancel(parent)
+	m.cancel = cancel
+	m.done = make(chan struct{})
+	go func() {
+		defer close(m.done)
+		defer cancel()
+		if err := m.supervise(ctx, m.runChild, 15*time.Minute); err != nil && ctx.Err() == nil {
+			m.failed <- err
+		}
+	}()
+	return nil
+}
+
+// Failures feeds the application's normal shutdown path if local recovery fails.
+func (m *Manager) Failures() <-chan error { return m.failed }
+
+func (m *Manager) Stop() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.done == nil {
+		return nil
+	}
+	m.cancel()
+	select {
+	case <-m.done:
+		m.done = nil
+		return nil
+	case <-time.After(12 * time.Second):
+		return fmt.Errorf("rclone shutdown deadline exceeded")
+	}
+}
+
+func (m *Manager) runChild(ctx context.Context, recoveries int) error {
+	cfg := config.Get().Mount
 	// Use lumberjack for log rotation instead of rclone's --log-file
 	rotatingLog := &lumberjack.Logger{
 		Filename:   filepath.Join(logger.GetLogPath(), "rclone.log"),
@@ -126,9 +157,10 @@ func (m *Manager) Start(ctx context.Context) error {
 		Compress:   true,
 	}
 
+	defer rotatingLog.Close()
 	args := []string{
 		"rcd",
-		"--rc-addr", ":" + cfg.Rclone.Port,
+		"--rc-addr", "127.0.0.1:" + cfg.Rclone.Port,
 		"--rc-no-auth", // We'll handle auth at the application level
 		"--config", filepath.Join(config.GetMainPath(), "rclone", "rclone.conf"),
 		// No --log-file, we capture output directly
@@ -147,107 +179,54 @@ func (m *Manager) Start(ctx context.Context) error {
 			args = append(args, "--cache-dir", cfg.Rclone.CacheDir)
 		}
 	}
-	m.cmd = exec.CommandContext(ctx, "rclone", args...)
-
-	// Route rclone output through lumberjack for rotation
-	m.cmd.Stdout = rotatingLog
-	m.cmd.Stderr = rotatingLog
-
-	if err := m.cmd.Start(); err != nil {
-		return fmt.Errorf("failed to start rclone: %w", err)
+	cmd := exec.Command("rclone", args...)
+	cmd.Stdout, cmd.Stderr = rotatingLog, rotatingLog
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start rclone: %w", err)
 	}
-	m.serverStarted.Store(true)
-
-	// Wait for server to be ready in a goroutine
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				m.logger.Error().Interface("panic", r).Msg("Panic in rclone RC server monitor")
-			}
-		}()
-
-		m.waitForServer()
-		close(m.serverReady)
-
-		// Start mounting here now
-
-		if err := m.waitForReady(30 * time.Second); err != nil {
-			m.logger.Error().Err(err).Msg("Client RC server did not become ready in time")
-			return
-		}
-
-		// Start mount
-		if err := m.startMount(m.ctx); err != nil {
-			m.logger.Error().Err(err).Msgf("Failed to mount rclone filesystem")
-		} else {
-			m.logger.Info().Msgf("Successfully mounted rclone filesystem")
-		}
-
-		// Wait for command to finish and log output
-		err := m.cmd.Wait()
-		switch {
-		case err == nil:
-			m.logger.Info().Msg("Client RC server exited normally")
-
-		case errors.Is(err, context.Canceled):
-			m.logger.Info().Msg("Client RC server terminated: context canceled")
-
-		case WasHardTerminated(err): // SIGKILL on *nix; non-zero exit on Windows
-			m.logger.Info().Msg("Client RC server hard-terminated")
-
-		default:
-		}
-	}()
-	return nil
-}
-
-// Stop stops the rclone RC server and unmounts all mounts
-func (m *Manager) Stop() error {
-	if !m.serverStarted.Load() {
-		return nil
-	}
-
-	m.logger.Info().Msg("Stopping rclone RC server")
-	// Cancel context and stop process
-	m.cancel()
-
-	// Stopping mount
-	m.stopMount()
-
-	if m.cmd != nil && m.cmd.Process != nil {
-		// Try graceful shutdown first
-		if err := m.cmd.Process.Signal(os.Interrupt); err != nil {
-			if killErr := m.cmd.Process.Kill(); killErr != nil {
-				return killErr
-			}
-		}
-
-		// Wait for process to exit with timeout
-		done := make(chan error, 1)
-		go func() {
-			done <- m.cmd.Wait()
-		}()
-
-		<-time.After(2 * time.Second)
-		if err := m.cmd.Process.Kill(); err != nil {
-			// Check if the process already finished
-			if !strings.Contains(err.Error(), "process already finished") {
-				return err
-			}
-		}
-
-		// Still wait for the Wait() to complete to clean up the process
+	// Only this goroutine reaps the process, including during shutdown.
+	exited := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(exited) }()
+	defer func() {
+		m.ready.Store(false)
 		select {
-		case <-done:
-			m.logger.Info().Msg("Client process cleanup completed")
-		case <-time.After(5 * time.Second):
-			m.logger.Error().Msg("Parse cleanup timeout")
+		case <-exited:
+		default:
+			if ctx.Err() != nil && m.IsMounted() {
+				unmountCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				_ = m.client.Unmount(unmountCtx, cfg.MountPath)
+				cancel()
+			}
+			_ = cmd.Process.Signal(os.Interrupt)
+			select {
+			case <-exited:
+			case <-time.After(3 * time.Second):
+				_ = cmd.Process.Kill()
+				<-exited
+			}
+		}
+		m.info.Store(nil)
+	}()
+
+	startup, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	for {
+		if err := m.client.Ping(startup); err == nil {
+			break
+		}
+		select {
+		case <-startup.Done():
+			return startup.Err()
+		case <-exited:
+			return fmt.Errorf("rclone exited before startup")
+		case <-time.After(500 * time.Millisecond):
 		}
 	}
-
-	m.serverStarted.Store(false)
-	m.logger.Info().Msg("Client RC server stopped")
-	return nil
+	if err := m.mountWithRetry(startup, 3); err != nil {
+		return fmt.Errorf("mount rclone: %w", err)
+	}
+	cancel()
+	return m.monitor(ctx, exited, cfg.MountPath, recoveries)
 }
 
 func (m *Manager) getMountInfo() *MountInfo {
@@ -259,48 +238,7 @@ func (m *Manager) IsMounted() bool {
 	return info != nil && info.Mounted
 }
 
-// Start creates the mount using rclone RC
-func (m *Manager) startMount(ctx context.Context) error {
-	// Check if already mounted
-	if m.IsMounted() {
-		m.logger.Info().Msg("Mount is already mounted")
-		return nil
-	}
-
-	// Try to ping rcd
-	if err := m.client.Ping(ctx); err != nil {
-		return fmt.Errorf("rclone RC server is not reachable: %w", err)
-	}
-
-	if err := m.mountWithRetry(ctx, 3); err != nil {
-		m.logger.Error().Err(err).Msg("Mount operation failed")
-		return err
-	}
-	go m.MonitorMounts(ctx)
-	return nil
-}
-
-func (m *Manager) stopMount() {
-	if !m.IsMounted() {
-		m.logger.Info().Msgf("Mount is not mounted, skipping unmount")
-		return
-	}
-
-	m.logger.Info().Msg("Unmounting via RC")
-
-	m.unmount(m.ctx)
-	m.logger.Info().Msgf("Successfully unmounted %s", m.getMountInfo().LocalPath)
-}
-
-// IsReady returns true if the RC server is ready
-func (m *Manager) IsReady() bool {
-	select {
-	case <-m.serverReady:
-		return true
-	default:
-		return false
-	}
-}
+func (m *Manager) IsReady() bool { return m.ready.Load() }
 
 // Refresh refreshes directories in the VFS cache
 func (m *Manager) Refresh(dirs []string) error {
@@ -323,34 +261,4 @@ func (m *Manager) GetLogger() zerolog.Logger {
 
 func (m *Manager) Type() string {
 	return "rclone"
-}
-
-// waitForServer waits for the RC server to become available
-func (m *Manager) waitForServer() {
-	maxAttempts := 30
-	for range maxAttempts {
-		if m.ctx.Err() != nil {
-			return
-		}
-
-		if err := m.client.Ping(m.ctx); err == nil {
-			return
-		}
-
-		time.Sleep(time.Second)
-	}
-
-	m.logger.Error().Msg("Client RC server not responding - mount operations will be disabled")
-}
-
-// waitForReady waits for the RC server to be ready
-func (m *Manager) waitForReady(timeout time.Duration) error {
-	select {
-	case <-m.serverReady:
-		return nil
-	case <-time.After(timeout):
-		return fmt.Errorf("timeout waiting for rclone RC server to be ready")
-	case <-m.ctx.Done():
-		return m.ctx.Err()
-	}
 }

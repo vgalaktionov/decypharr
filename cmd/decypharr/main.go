@@ -135,7 +135,7 @@ func createMountManager(mgr *manager.Manager, cfg *config.Config) manager.MountM
 
 func startServices(ctx context.Context, manager *manager.Manager, cancelSvc context.CancelFunc, srv *server.Server) error {
 	var wg sync.WaitGroup
-	errChan := make(chan error, 3)
+	errChan := make(chan error, 5) // one result per service, including mount recovery
 
 	_log := logger.Default()
 
@@ -180,6 +180,18 @@ func startServices(ctx context.Context, manager *manager.Manager, cancelSvc cont
 	safeGo(func() error {
 		return srv.Start(ctx)
 	})
+
+	// Only the embedded rclone manager signals exhausted local recovery.
+	if mount, ok := manager.MountManager().(*rclone.Manager); ok && mount != nil {
+		safeGo(func() error {
+			select {
+			case <-ctx.Done():
+				return nil
+			case err := <-mount.Failures():
+				return err
+			}
+		})
+	}
 
 	// Start manager (which handles mounts, processing, etc.)
 	safeGo(func() error {

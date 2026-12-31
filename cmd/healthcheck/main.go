@@ -22,6 +22,7 @@ type HealthStatus struct {
 	QbitAPI       bool `json:"qbit_api"`
 	WebUI         bool `json:"web_ui"`
 	WebDAVService bool `json:"webdav_service"`
+	Mount         bool `json:"mount"`
 	OverallStatus bool `json:"overall_status"`
 }
 
@@ -64,7 +65,8 @@ func main() {
 	status.WebDAVService = cfg.DisableWebDav || checkBaseWebdav(ctx, client, baseUrl, port, cfg)
 	// Determine overall status
 	// Consider the application healthy if core services are running
-	status.OverallStatus = status.QbitAPI && status.WebUI && status.WebDAVService
+	status.Mount = mountHealthy(os.Getenv("RCLONE_MOUNT_HEALTH_FILE"), time.Now())
+	status.OverallStatus = status.QbitAPI && status.WebUI && status.WebDAVService && status.Mount
 
 	// Optional: output health status as JSON for logging
 	if debug {
@@ -172,4 +174,22 @@ func isHealthyStatus(statusCode int, authMayBeRequired bool, expectedStatusCodes
 
 func isRedirect(statusCode int) bool {
 	return statusCode >= http.StatusMultipleChoices && statusCode < http.StatusBadRequest
+}
+
+// Consume the bounded in-process probe. Performing fresh filesystem I/O here
+// would pile up uninterruptible Docker probes on a dead FUSE connection.
+func mountHealthy(path string, now time.Time) bool {
+	if path == "" {
+		return true
+	}
+	b, err := os.ReadFile(path)
+	var h struct {
+		Healthy bool  `json:"healthy"`
+		Updated int64 `json:"updated"`
+	}
+	if err != nil || json.Unmarshal(b, &h) != nil {
+		return false
+	}
+	age := now.Unix() - h.Updated
+	return h.Healthy && age >= 0 && age < 90
 }

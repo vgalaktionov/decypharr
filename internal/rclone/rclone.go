@@ -126,18 +126,6 @@ func (r *Client) Refresh(ctx context.Context, dirs []string, fs string) error {
 	return nil
 }
 
-func (r *Client) CheckMountHealth(ctx context.Context, fs string) error {
-	req := Request{
-		Command: "operations/list",
-		Args: map[string]any{
-			"fs":     fs,
-			"remote": "",
-		},
-	}
-	err := r.Do(ctx, req, nil)
-	return err
-}
-
 func (r *Client) Ping(ctx context.Context) error {
 	req := Request{Command: "core/version"}
 	err := r.Do(ctx, req, nil)

@@ -20,6 +20,7 @@ func (m *Manager) mountWithRetry(ctx context.Context, maxRetries int) error {
 		func() error {
 			return m.performMount(ctx)
 		},
+		retry.Context(ctx),
 		retry.Attempts(uint(maxRetries)+1),
 		retry.Delay(config.DefaultRetryDelay),
 		retry.DelayType(retry.FixedDelay),
@@ -34,29 +35,27 @@ func (m *Manager) mountWithRetry(ctx context.Context, maxRetries int) error {
 func (m *Manager) performMount(ctx context.Context) error {
 	cfg := config.Get().Mount
 
-	// Create mount directory if not on windows
-	if runtime.GOOS != "windows" {
-		_ = os.MkdirAll(cfg.MountPath, 0755)
-	}
-
-	// Check if already mounted
-	mountInfo := m.getMountInfo()
-
-	if mountInfo != nil && mountInfo.Mounted {
-		m.logger.Info().Msg("Already mounted")
-		return nil
-	}
-
-	// Clean up any stale mount first
-	if mountInfo != nil && !mountInfo.Mounted {
-		err := m.forceUnmount(ctx)
+	// A dead rclone can leave a disconnected FUSE mount behind. Detach
+	// only a verified rclone mount before accessing the directory.
+	if runtime.GOOS == "linux" {
+		mounted, err := mountedAt(cfg.MountPath)
 		if err != nil {
+			return err
+		}
+		if mounted {
+			if err := m.forceUnmount(ctx); err != nil {
+				return err
+			}
+		}
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.MkdirAll(cfg.MountPath, 0755); err != nil {
 			return err
 		}
 	}
 
 	// Create rclone config for this provider
-	if err := m.createConfig(); err != nil {
+	if err := m.createConfig(ctx); err != nil {
 		return fmt.Errorf("failed to create rclone config: %w", err)
 	}
 
@@ -172,7 +171,6 @@ func (m *Manager) performMount(ctx context.Context) error {
 	mountArgs["mountOpt"] = mountOpt
 
 	if err := m.client.Mount(ctx, mountArgs); err != nil {
-		_ = m.forceUnmount(ctx)
 		return fmt.Errorf("failed to mount %s via RC: %w", cfg.MountPath, err)
 	}
 
@@ -190,41 +188,8 @@ func (m *Manager) performMount(ctx context.Context) error {
 	return nil
 }
 
-// unmount is the internal unmount function
-func (m *Manager) unmount(ctx context.Context) {
-	mountInfo := m.getMountInfo()
-
-	if mountInfo == nil || !mountInfo.Mounted {
-		m.logger.Info().Msg("Mount not found or already unmounted")
-		return
-	}
-
-	m.logger.Info().Msg("Unmounting")
-
-	// Try RC unmount first
-
-	err := m.client.Unmount(context.Background(), mountInfo.LocalPath)
-
-	// If RC unmount fails or server is not ready, try force unmount
-	if err != nil {
-		m.logger.Warn().Err(err).Msg("RC unmount failed, trying force unmount")
-		if err := m.forceUnmount(ctx); err != nil {
-			m.logger.Error().Err(err).Msg("Force unmount failed")
-			// Don't return error here, update the state anyway
-		}
-	}
-
-	// Update mount info
-	mountInfo.Mounted = false
-	mountInfo.Error = ""
-	if err != nil {
-		mountInfo.Error = err.Error()
-	}
-	m.logger.Info().Msg("Unmount completed")
-}
-
 // createConfig creates an rclone config entry for the provider
-func (m *Manager) createConfig() error {
+func (m *Manager) createConfig(ctx context.Context) error {
 	args := map[string]any{
 		"name": ConfigName,
 		"type": "webdav",
@@ -234,7 +199,7 @@ func (m *Manager) createConfig() error {
 			"pacer_min_sleep": "0",
 		},
 	}
-	if err := m.client.CreateConfig(context.Background(), args); err != nil {
+	if err := m.client.CreateConfig(ctx, args); err != nil {
 		return fmt.Errorf("failed to create rclone config: %w", err)
 	}
 	return nil
@@ -244,10 +209,9 @@ func (m *Manager) createConfig() error {
 func (m *Manager) forceUnmount(ctx context.Context) error {
 	mountPath := config.Get().Mount.MountPath
 	methods := [][]string{
-		{"umount", mountPath},
+		{"fusermount3", "-uz", mountPath},
 		{"umount", "-l", mountPath}, // lazy unmount
 		{"fusermount", "-uz", mountPath},
-		{"fusermount3", "-uz", mountPath},
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
