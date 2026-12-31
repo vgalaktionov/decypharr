@@ -174,6 +174,26 @@ type torrentAddErrorResponse struct {
 	Permanent bool   `json:"permanent"`
 }
 
+// SendToDebrid joins provider failures. A real failure on any route must
+// remain visible even if another provider declined a cached-only add.
+func onlyCacheMisses(err error) bool {
+	for ; err != nil; err = errors.Unwrap(err) {
+		if err == customerror.ErrCachedOnlyMiss {
+			return true
+		}
+		if group, ok := err.(interface{ Unwrap() []error }); ok {
+			causes := group.Unwrap()
+			for _, cause := range causes {
+				if !onlyCacheMisses(cause) {
+					return false
+				}
+			}
+			return len(causes) > 0
+		}
+	}
+	return false
+}
+
 func writeTorrentAddError(w http.ResponseWriter, err error) {
 	status := http.StatusBadGateway
 	response := torrentAddErrorResponse{
@@ -182,7 +202,12 @@ func writeTorrentAddError(w http.ResponseWriter, err error) {
 		Retryable: true,
 	}
 
-	if typed, ok := errors.AsType[*customerror.Error](err); ok {
+	// Whisparr treats 409 as a rejection of this release and continues
+	// with the next candidate. Cache availability can change later.
+	if onlyCacheMisses(err) {
+		status = http.StatusConflict
+		response = torrentAddErrorResponse{Error: customerror.ErrCachedOnlyMiss.Error(), Code: "torrent_not_cached"}
+	} else if typed, ok := errors.AsType[*customerror.Error](err); ok {
 		status = typed.StatusCode()
 		response.Code = typed.Code
 		response.Retryable = typed.IsRetryable()

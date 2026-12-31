@@ -62,7 +62,29 @@ func TestWriteTorrentAddErrorPreservesSemantics(t *testing.T) {
 			code:      "torrent_blocked",
 			permanent: true,
 		},
-		"not cached": {
+		"confirmed cached-only refusal": {
+			err:    fmt.Errorf("submit: %w", errors.Join(customerror.ErrCachedOnlyMiss)),
+			status: http.StatusConflict,
+			code:   "torrent_not_cached",
+		},
+		"all providers declined": {
+			err:    errors.Join(customerror.ErrCachedOnlyMiss, fmt.Errorf("other: %w", customerror.ErrCachedOnlyMiss)),
+			status: http.StatusConflict,
+			code:   "torrent_not_cached",
+		},
+		"mixed failure": {
+			err:       fmt.Errorf("submit: %w", errors.Join(customerror.ErrCachedOnlyMiss, errors.New("connection reset"))),
+			status:    http.StatusBadGateway,
+			code:      "provider_error",
+			retryable: true,
+		},
+		"unrelated 404": {
+			err:       errors.New("torbox API error: Status: 404"),
+			status:    http.StatusBadGateway,
+			code:      "provider_error",
+			retryable: true,
+		},
+		"post-submit still downloading": {
 			err:       fmt.Errorf("status: %w", customerror.TorrentNotCachedError),
 			status:    http.StatusNotFound,
 			code:      "torrent_not_cached",

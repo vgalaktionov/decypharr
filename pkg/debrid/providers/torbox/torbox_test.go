@@ -2,6 +2,7 @@ package torbox
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/rs/zerolog"
 	"github.com/sirrobot01/decypharr/internal/config"
+	"github.com/sirrobot01/decypharr/internal/customerror"
 	"github.com/sirrobot01/decypharr/internal/request"
 	"github.com/sirrobot01/decypharr/internal/utils"
 	"github.com/sirrobot01/decypharr/pkg/debrid/account"
@@ -309,5 +311,55 @@ func TestFetchDownloadLinkFallsBackToRedirectURL(t *testing.T) {
 	}
 	if !strings.Contains(dl.DownloadLink, "/api/torrents/requestdl?") || !strings.Contains(dl.DownloadLink, "redirect=true") {
 		t.Fatalf("DownloadLink = %q, want the redirect URL", dl.DownloadLink)
+	}
+}
+
+func TestSubmitMagnetOnlyExplicitCacheMiss(t *testing.T) {
+	config.Reset()
+	config.SetConfigPath(t.TempDir())
+	t.Cleanup(config.Reset)
+	const miss = `{"success":false,"error":"DOWNLOAD_NOT_CACHED","detail":"private detail","data":null}`
+	for _, tc := range []struct {
+		name               string
+		status             int
+		body               string
+		uncached, wantMiss bool
+	}{
+		{"cached-only refusal", 404, miss, false, true},
+		{"uncached allowed", 404, miss, true, false},
+		{"wrong endpoint", 404, `{"success":false,"error":"ENDPOINT_NOT_FOUND"}`, false, false},
+		{"different error", 404, `{"success":false,"error":"ITEM_NOT_FOUND","detail":"DOWNLOAD_NOT_CACHED"}`, false, false},
+		{"missing success", 404, `{"error":"DOWNLOAD_NOT_CACHED"}`, false, false},
+		{"null success", 404, `{"success":null,"error":"DOWNLOAD_NOT_CACHED"}`, false, false},
+		{"contradictory", 404, `{"success":true,"error":"DOWNLOAD_NOT_CACHED"}`, false, false},
+		{"proxy", 404, "<html>not found</html>", false, false},
+		{"empty", 404, "", false, false},
+		{"malformed", 404, miss + "junk", false, false},
+		{"oversize", 404, miss + strings.Repeat(" ", 8192), false, false},
+		{"authentication", 401, miss, false, false},
+		{"authorization", 403, miss, false, false},
+		{"conflict", 409, miss, false, false},
+		{"rate limit", 429, miss, false, false},
+		{"quota", 429, `{"success":false,"error":"DAILY_BANDWIDTH_LIMIT_EXCEEDED"}`, false, false},
+		{"outage", 500, miss, false, false},
+		{"gateway", 502, miss, false, false},
+		{"success status", 200, miss, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.Path != "/api/torrents/createtorrent" || (r.FormValue("add_only_if_cached") == "true") == tc.uncached || r.FormValue("as_queued") != "" {
+					t.Error("unexpected create request or cache policy")
+				}
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, tc.body)
+			}))
+			t.Cleanup(server.Close)
+			got, err := testTorbox(server.URL).SubmitMagnet(&types.Torrent{
+				Magnet: &utils.Magnet{Link: "magnet:?xt=urn:btih:abc"}, DownloadUncached: tc.uncached,
+			})
+			if got != nil || err == nil || errors.Is(err, customerror.ErrCachedOnlyMiss) != tc.wantMiss || strings.Contains(err.Error(), "private detail") {
+				t.Fatalf("got %v, err %v, want cache miss %v", got, err, tc.wantMiss)
+			}
+		})
 	}
 }

@@ -55,6 +55,10 @@ var TooManyActiveDownloadsError = (&Error{
 	Code:       "too_many_active_downloads",
 }).Retryable() // slot exhaustion is transient — retry after backoff
 
+// ErrCachedOnlyMiss means the provider explicitly declined a cached-only
+// create. An existing torrent still downloading is a different condition.
+var ErrCachedOnlyMiss = errors.New("cached-only torrent was not added")
+
 var TorrentNotCachedError = (&Error{
 	statusCode: 404,
 	err:        errors.New("torrent not cached"),

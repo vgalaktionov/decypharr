@@ -173,21 +173,6 @@ func (tb *Torbox) doGetWithClient(ctx context.Context, client *request.Client, e
 	return client.DoJSON(req, result)
 }
 
-func (tb *Torbox) doPostFormWithClient(client *request.Client, endpoint string, formData map[string]string, result any) (*http.Response, error) {
-	form := url.Values{}
-	for k, v := range formData {
-		form.Set(k, v)
-	}
-
-	req, err := http.NewRequest(http.MethodPost, tb.Host+endpoint, strings.NewReader(form.Encode()))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-
-	return client.DoJSON(req, result)
-}
-
 // doPostJSON performs a POST request with a JSON body.
 func (tb *Torbox) doPostJSON(endpoint string, payload any, result any) (*http.Response, error) {
 	var body io.Reader
@@ -258,22 +243,32 @@ func (tb *Torbox) SubmitMagnet(torrent *types.Torrent) (*types.Torrent, error) {
 	if tb.quotaPaused() {
 		return nil, errDailyQuota
 	}
-	var data AddMagnetResponse
-
-	formData := map[string]string{
-		"magnet": torrent.Magnet.Link,
-	}
+	form := url.Values{"magnet": {torrent.Magnet.Link}}
 	if !torrent.DownloadUncached {
-		formData["add_only_if_cached"] = "true"
+		form.Set("add_only_if_cached", "true")
 	}
 
-	resp, err := tb.doPostFormWithClient(tb.submissionClient(), "/api/torrents/createtorrent", formData, &data)
+	req, err := http.NewRequest(http.MethodPost, tb.Host+"/api/torrents/createtorrent", strings.NewReader(form.Encode()))
 	if err != nil {
 		return nil, err
 	}
-
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := tb.submissionClient().Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer request.DrainAndClose(resp.Body)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		// Other 404s include missing endpoints and accounts. Never infer a
+		// cache miss from the HTTP status or human-readable detail alone.
+		if !torrent.DownloadUncached && resp.StatusCode == http.StatusNotFound && cachedOnlyMiss(resp.Body) {
+			return nil, customerror.ErrCachedOnlyMiss
+		}
 		return nil, fmt.Errorf("torbox API error: Status: %d", resp.StatusCode)
+	}
+	var data AddMagnetResponse
+	if err := request.DecodeJSON(resp, &data); err != nil {
+		return nil, err
 	}
 	// An array response can list several torrents; take the one for this hash.
 	var id int
@@ -291,6 +286,19 @@ func (tb *Torbox) SubmitMagnet(torrent *types.Torrent) (*types.Torrent, error) {
 	torrent.Added = time.Now()
 
 	return torrent, nil
+}
+
+func cachedOnlyMiss(body io.Reader) bool {
+	const limit = 8192
+	raw, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if err != nil || len(raw) > limit {
+		return false
+	}
+	var result struct {
+		Success *bool  `json:"success"`
+		Error   string `json:"error"`
+	}
+	return json.Unmarshal(raw, &result) == nil && result.Success != nil && !*result.Success && result.Error == "DOWNLOAD_NOT_CACHED"
 }
 
 func (tb *Torbox) getTorboxStatus(status string, finished bool) types.TorrentStatus {
